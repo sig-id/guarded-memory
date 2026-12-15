@@ -2,7 +2,7 @@
 //! report, not only the powers of two Kani proves: the
 //! payload span is the smallest whole number of pages holding the frame, both
 //! guard pages fit around it, and the layout overflows only where those pages
-//! no longer fit a `usize`.
+//! exceed Rust’s allocation limit.
 
 use proptest::prelude::*;
 
@@ -13,6 +13,7 @@ use super::guarded_region_layout;
 fn payload() -> impl Strategy<Value = usize> {
     prop_oneof![
         3 => 0usize..=1 << 16,
+        1 => (isize::MAX as usize - (1 << 16))..=isize::MAX as usize,
         1 => (usize::MAX - (1 << 16))..=usize::MAX,
         1 => Just(usize::MAX),
     ]
@@ -36,7 +37,7 @@ fn the_layout_rounds_every_frame_up_to_whole_pages_or_overflows() {
         let page = page as u128;
         let span = frame.div_ceil(page) * page;
         let total = span + 2 * page;
-        let expected = (total <= usize::MAX as u128).then_some((span as usize, total as usize));
+        let expected = (total <= isize::MAX as u128).then_some((span as usize, total as usize));
         prop_assert_eq!(guarded_region_layout(payload, page as usize), expected);
         if let Some((span, total)) = expected {
             let frame = payload.max(1);

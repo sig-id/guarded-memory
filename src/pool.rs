@@ -409,6 +409,56 @@ struct Class {
     empty: usize,
 }
 
+impl Class {
+    /// Detach an empty chunk from both indices before returning its page.
+    fn remove_empty(&mut self, id: usize) -> Chunk {
+        let chunk = self.chunks[id].take().unwrap_or_else(|| std::process::abort());
+        let at = chunk.available_at;
+        self.available.swap_remove(at);
+        if let Some(&moved) = self.available.get(at) {
+            self.chunks[moved]
+                .as_mut()
+                .unwrap_or_else(|| std::process::abort())
+                .available_at = at;
+        }
+        self.vacant_ids.push(id);
+        chunk
+    }
+}
+
+/// Retry once after returning idle pages to the OS. Called only after the
+/// unsuccessful attempt has dropped all class and arena locks. Never take a
+/// class lock under the arena lock or hold two class locks simultaneously.
+pub(crate) fn with_reclaim<T>(allocate: impl Fn() -> Option<T>) -> Option<T> {
+    if let Some(value) = allocate() {
+        return Some(value);
+    }
+    for index in 0..CLASSES.len() {
+        let mut class = lock(index);
+        let slots = slots_per_chunk(index);
+        while class.empty != 0 {
+            let id = class
+                .available
+                .iter()
+                .copied()
+                .find(|&id| class.chunks[id].as_ref().is_some_and(|c| c.free_slots == slots))
+                .unwrap_or_else(|| std::process::abort());
+            class.empty -= 1;
+            let chunk = class.remove_empty(id);
+            release_chunk(index, chunk);
+        }
+    }
+    {
+        let mut state = lock_arena();
+        if let ArenaState::Reserved(arena) = &mut *state {
+            while let Some(slot) = arena.idle_spans.pop() {
+                arena.release_span(slot);
+            }
+        }
+    }
+    allocate()
+}
+
 static CLASSES: [Mutex<Class>; SLOT_CAPACITIES.len()] = [const {
     Mutex::new(Class {
         chunks: Vec::new(),
@@ -511,32 +561,27 @@ impl Drop for Slot {
                 class.empty += 1;
                 None
             } else {
-                let at = chunk.available_at;
-                class.available.swap_remove(at);
-                if let Some(moved) = class.available.get(at).copied() {
-                    match class.chunks.get_mut(moved).and_then(Option::as_mut) {
-                        Some(moved) => moved.available_at = at,
-                        None => std::process::abort(),
-                    }
-                }
-                class.vacant_ids.push(self.chunk);
-                class.chunks[self.chunk].take()
+                Some(class.remove_empty(self.chunk))
             }
         };
         // Check, wipe and return the page outside the class lock. The chunk
         // was removed from the class above, so nothing else can reach it.
         if let Some(chunk) = released {
-            if !chunk.is_pristine(self.class) {
-                std::process::abort();
-            }
-            // SAFETY: the chunk owns its whole writable page and no slot is live.
-            #[allow(unsafe_code)]
-            unsafe {
-                std::slice::from_raw_parts_mut(chunk.base.as_ptr(), platform::page_size()).zeroize();
-            }
-            release_page(chunk.page, chunk.base);
+            release_chunk(self.class, chunk);
         }
     }
+}
+
+fn release_chunk(class: usize, chunk: Chunk) {
+    if !chunk.is_pristine(class) {
+        std::process::abort();
+    }
+    // SAFETY: the chunk owns its whole writable page and no slot is live.
+    #[allow(unsafe_code)]
+    unsafe {
+        std::slice::from_raw_parts_mut(chunk.base.as_ptr(), platform::page_size()).zeroize();
+    }
+    release_page(chunk.page, chunk.base);
 }
 
 /// Reserve a zeroed slot for a secret of `secret_len` bytes.
@@ -670,6 +715,7 @@ mod tests {
     fn transient_slot_spans_as_many_pages_as_the_framed_value_needs() {
         use crate::{GuardedBytes, GuardedKey, Storage};
 
+        let _serial = LARGEST_CLASS.lock().unwrap();
         let page = platform::page_size();
         let small = GuardedBytes::try_zeroed_transient(MAX_SLAB_LEN).unwrap();
         assert!(matches!(small.region, Storage::Pooled(_)));
@@ -1052,7 +1098,8 @@ mod tests {
     /// own release would remove the wrong entry.
     #[test]
     fn releasing_a_chunk_that_is_not_last_keeps_the_available_queue_consistent() {
-        const CLASS: usize = 5;
+        let _serial = LARGEST_CLASS.lock().unwrap();
+        const CLASS: usize = LARGEST;
         let per_chunk = slots_per_chunk(CLASS);
         // Six full chunks, in the order they were filled. None is available.
         let slots: Vec<Slot> = (0..6 * per_chunk)

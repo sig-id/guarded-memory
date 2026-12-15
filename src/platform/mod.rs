@@ -22,6 +22,8 @@ pub(super) use linux::{alloc_guarded_region, harden_process, lock_all_memory, re
 
 #[cfg(all(target_os = "macos", not(miri)))]
 mod macos;
+#[cfg(all(target_os = "macos", not(miri), any(test, feature = "tracing")))]
+pub(super) use macos::report_core_dump_exclusion;
 #[cfg(all(target_os = "macos", not(miri)))]
 pub(super) use macos::{alloc_guarded_region, harden_process, lock_all_memory, reserve_arena};
 
@@ -53,11 +55,11 @@ pub(crate) enum Access {
 }
 
 /// Page-rounded payload span and total mapping length (guard page, span,
-/// guard page) for a payload of `payload_len` bytes; `None` on overflow.
+/// guard page) for a payload of `payload_len` bytes. Rust bounds allocations by isize::MAX.
 pub(super) fn guarded_region_layout(payload_len: usize, page_size: usize) -> Option<(usize, usize)> {
     let payload_span_len = payload_len.max(1).div_ceil(page_size).checked_mul(page_size)?;
     let total_len = page_size.checked_mul(2)?.checked_add(payload_span_len)?;
-    Some((payload_span_len, total_len))
+    (total_len <= isize::MAX as usize).then_some((payload_span_len, total_len))
 }
 
 #[cfg(test)]
@@ -77,12 +79,13 @@ mod kani_proofs {
         let page_size = 1usize << page_shift;
         match guarded_region_layout(payload_len, page_size) {
             Some((span, total)) => {
+                assert!(total <= isize::MAX as usize);
                 assert!(span >= payload_len.max(1));
                 assert_eq!(span % page_size, 0);
                 assert!(span - payload_len.max(1) < page_size);
                 assert_eq!(total, span + 2 * page_size);
             }
-            None => assert!(payload_len > usize::MAX - 3 * page_size),
+            None => assert!(payload_len as u128 + 3 * page_size as u128 > isize::MAX as u128),
         }
     }
 }
