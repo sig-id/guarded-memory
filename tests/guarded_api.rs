@@ -91,3 +91,62 @@ fn key_selection_accepts_a_comparison_without_converting_it_to_bool() {
     out.ct_select(&a, &b, a.ct_eq(&a));
     assert!(bool::from(out.ct_eq(&b)));
 }
+
+#[test]
+fn owners_support_redacted_debug_and_default_key_type() {
+    #[derive(Debug)]
+    struct State {
+        key: GuardedKey,
+        bytes: GuardedBytes,
+    }
+    let key: GuardedKey = GuardedKey::allocate().unwrap();
+    let state = State {
+        key,
+        bytes: GuardedBytes::take_vec(b"sample".to_vec()).unwrap(),
+    };
+    assert_eq!(state.key.read().len(), 32);
+    assert_eq!(state.bytes.len(), 6);
+    assert_eq!(
+        format!("{state:?}"),
+        "State { key: GuardedKey([REDACTED]), bytes: GuardedBytes([REDACTED]) }"
+    );
+}
+
+#[test]
+fn allocation_errors_distinguish_layout_and_preserve_os_source() {
+    use guarded_memory::AllocationError;
+    use std::error::Error;
+    assert!(matches!(
+        GuardedBytes::allocate(usize::MAX),
+        Err(AllocationError::InvalidLayout)
+    ));
+    assert!(matches!(
+        GuardedBytes::allocate_transient(usize::MAX),
+        Err(AllocationError::InvalidLayout)
+    ));
+    let error = AllocationError::Os(std::io::Error::from_raw_os_error(5));
+    let source = error.source().unwrap().downcast_ref::<std::io::Error>().unwrap();
+    assert_eq!(source.raw_os_error(), Some(5));
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serialization_requires_an_explicit_field_policy() {
+    use guarded_memory::SecretString;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Config {
+        #[serde(skip_serializing)]
+        token: SecretString,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Wire {
+        #[serde(serialize_with = "guarded_memory::plaintext::serialize")]
+        token: SecretString,
+    }
+    let json = r#"{"token":"sample"}"#;
+    let config: Config = serde_json::from_str(json).unwrap();
+    assert_eq!(serde_json::to_string(&config).unwrap(), "{}");
+    let wire: Wire = serde_json::from_str(json).unwrap();
+    assert_eq!(config.token, wire.token);
+    assert_eq!(serde_json::to_string(&wire).unwrap(), json);
+}

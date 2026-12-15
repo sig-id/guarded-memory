@@ -4,6 +4,20 @@
 //! scoped borrows. [`GuardedBytes`] and [`GuardedKey`] implement [`ConstantTimeEq`]
 //! and provide conditional selection into existing guarded storage.
 //!
+//! # Getting started
+//!
+//! Use [`GuardedKey::allocate`] or [`GuardedBytes::allocate`] to handle
+//! [`AllocationError`] explicitly. Required constructors such as `zeroed`,
+//! `new` and `from_slice` abort if allocation fails.
+//!
+//! ```
+//! use guarded_memory::GuardedKey;
+//! let mut key = GuardedKey::<32>::allocate()?;
+//! key.with_key_bytes_mut(|bytes| getrandom::fill(bytes))?;
+//! key.zeroize();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! # Architecture
 //!
 //! [`GuardedBytes`] stores arbitrary secret bytes inside a dedicated memory
@@ -45,8 +59,9 @@
 //! for one request or operation: passwords, bearer tokens, minted entropy.
 //! Values of at most 2032 bytes take a slot in one arena reserved at first
 //! use, instead of each owning a mapping. Pages inside the arena are locked
-//! when a size class needs them and released when they empty, so allocating
-//! and reading a small transient value makes no syscalls once its page is in use.
+//! when a size class needs them. The pool retains up to four empty pages per
+//! size class and four idle payload pages across whole-page slots. Allocation
+//! pressure releases idle pages before a retry.
 //! From the table above they keep swap prevention, dump and fork exclusion,
 //! canaries and zeroization. Guard pages flank the arena, not the value, and
 //! the access-control layer does not apply: a slab slot stays readable and
@@ -60,9 +75,14 @@
 //! on nearly every request is never at rest in practice, so it can opt out
 //! with `into_resident` ([`GuardedKey::into_resident`],
 //! [`GuardedBytes::into_resident`], [`SecretString::into_resident`]). A
-//! resident value keeps its own mapping, guard pages, lock and canaries and
-//! stays mapped read-only, so reads make no syscalls. It gives up only being
-//! inaccessible between reads.
+//! resident value keeps its original storage. Residency changes the read
+//! policy and never moves a pooled value to a dedicated mapping.
+//!
+//! | Storage | Between ordinary accesses | After `into_resident()` |
+//! | --- | --- | --- |
+//! | Dedicated, including fallback | Inaccessible | Read-only |
+//! | Small shared slot | Read/write | Read/write |
+//! | Whole-page arena slot | Inaccessible | Read-only |
 //!
 //! The `resident_read_latency` integration test measures scoped reads of one
 //! 32-byte key (50,000 reads per thread). In an optimized Linux x86-64 build
@@ -140,7 +160,7 @@ mod compare;
 mod typed;
 #[cfg(any(test, feature = "metrics"))]
 pub use budget::record_locked_memory_metrics;
-pub use budget::{can_retain_guarded_key, guarded_cache_admission_limit};
+pub use budget::{AllocationError, can_retain_guarded_key, guarded_cache_admission_limit};
 pub use subtle::{Choice, ConstantTimeEq};
 pub use typed::Guarded;
 
@@ -227,16 +247,18 @@ enum Storage {
 
 impl Storage {
     /// Storage for a secret of `len` bytes, canaries included.
-    fn allocate(len: usize, placement: Placement) -> Option<Self> {
-        let framed = canary::framed_len(len)?;
-        platform::guarded_region_layout(framed, platform::page_size())?;
+    fn allocate(len: usize, placement: Placement) -> Result<Self, AllocationError> {
+        let framed = canary::framed_len(len).ok_or(AllocationError::InvalidLayout)?;
+        platform::guarded_region_layout(framed, platform::page_size()).ok_or(AllocationError::InvalidLayout)?;
+        // Reject invalid sizes before charging the process-wide key on first use.
+        canary::ensure_key(match placement {
+            Placement::Dedicated(mode) => mode,
+            Placement::Transient => AllocationMode::Fallible,
+        })?;
         let dedicated = |mode, kind| {
             pool::with_reclaim(|| GuardedRegion::allocate(framed, mode, kind))
                 .map(Self::Dedicated)
-                .or_else(|| {
-                    budget::failed(kind);
-                    None
-                })
+                .inspect_err(|_| budget::failed(kind))
         };
         match placement {
             Placement::Transient => {
@@ -246,8 +268,9 @@ impl Storage {
                     } else {
                         pool::allocate_page_slot(len).map(Self::PageSlot)
                     }
+                    .ok_or(())
                 });
-                pooled.or_else(|| {
+                pooled.or_else(|()| {
                     budget::failed(budget::ChargeKind::Pool);
                     #[cfg(any(test, feature = "metrics"))]
                     metrics::counter!("guarded_memory_transient_fallbacks_total").increment(1);
@@ -513,17 +536,26 @@ pub(crate) fn lock_or_abort<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexG
 
 /// Arbitrary secret bytes in hardened native memory.
 ///
-/// The guarded region is inaccessible at rest. Read access is explicit and
+/// Dedicated regions are inaccessible at rest by default. Read access is explicit and
 /// scoped through [`GuardedBytes::read`] or [`GuardedBytes::with_bytes`].
 pub struct GuardedBytes {
     region: Storage,
+    /// Public length. Readers hide the unused tail, including the EOF byte.
     len: usize,
+    /// Original payload length used for frame checks and teardown.
+    allocation_len: usize,
     /// Outstanding read guards, plus one permanent read while resident.
     active_reads: AtomicU32,
     /// Kept readable between reads; see [`Self::into_resident`].
     resident: bool,
     #[cfg(any(test, feature = "tracing"))]
     instance_id: Option<NonZeroU64>,
+}
+
+impl fmt::Debug for GuardedBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GuardedBytes([REDACTED])")
+    }
 }
 
 impl GuardedBytes {
@@ -539,6 +571,8 @@ impl GuardedBytes {
     /// The source is zeroized through an RAII guard, so the wipe also happens
     /// if construction unwinds (for example, because a tracing subscriber
     /// panicked during the allocation diagnostics).
+    ///
+    /// Aborts if allocation fails.
     pub fn new(bytes: &mut [u8]) -> Self {
         /// Borrowed counterpart of `zeroize::Zeroizing`, which owns its value:
         /// `zeroize` has no `Zeroize` impl for `&mut [u8]`, so a borrowed wipe
@@ -563,14 +597,18 @@ impl GuardedBytes {
     ///
     /// The owned allocation is wrapped in [`zeroize::Zeroizing`], so the wipe
     /// also happens if construction unwinds.
+    ///
+    /// Aborts if allocation fails.
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         let bytes = zeroize::Zeroizing::new(bytes);
         Self::from_slice(&bytes)
     }
 
     /// Read a trusted file or a length-limited reader directly into guarded memory.
-    /// The returned length identifies the populated prefix. Each region reserves one
-    /// extra guarded byte to check for EOF at a capacity boundary. Size the initial
+    /// Allocation failures carry an [`AllocationError`] in [`std::io::Error::get_ref`].
+    /// The returned length equals [`Self::len`]. Only input bytes are exposed,
+    /// including after UTF-8 conversion or transfer to an owned read guard.
+    /// Each region reserves one extra hidden byte to check for EOF. Size the initial
     /// capacity for the typical input and budget for both regions while it grows.
     pub fn read_from(reader: impl std::io::Read, initial_capacity: usize) -> std::io::Result<(Self, usize)> {
         Self::read_growing(reader, initial_capacity, None)
@@ -582,7 +620,16 @@ impl GuardedBytes {
     /// region never exceeds `max_len + 1` guarded bytes, and once more than
     /// `max_len` bytes have arrived the call fails with
     /// [`std::io::ErrorKind::InvalidData`] without reading further. The returned
-    /// length identifies the populated prefix.
+    /// length equals [`Self::len`]. Unused capacity stays private.
+    ///
+    /// ```
+    /// use guarded_memory::{GuardedBytes, SecretString};
+    /// let (input, used) = GuardedBytes::read_from_limited(&b"abc"[..], 128, 4096)?;
+    /// assert_eq!(used, 3);
+    /// let text = SecretString::try_from_utf8(input)?;
+    /// text.with_secret(|s| assert_eq!(s, "abc"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn read_from_limited(
         reader: impl std::io::Read, initial_capacity: usize, max_len: usize,
     ) -> std::io::Result<(Self, usize)> {
@@ -596,20 +643,30 @@ impl GuardedBytes {
     ) -> std::io::Result<(Self, usize)> {
         use std::io;
 
-        let unavailable = || io::Error::other("guarded input memory unavailable");
-        let allocate = |capacity: usize| {
-            capacity
-                .checked_add(1)
-                .and_then(Self::try_zeroed)
-                .ok_or_else(unavailable)
-        };
+        let overflow = || io::Error::other(AllocationError::InvalidLayout);
+        let allocate =
+            |capacity: usize| Self::allocate(capacity.checked_add(1).ok_or_else(overflow)?).map_err(io::Error::other);
         let cap = limit.unwrap_or(usize::MAX);
         let mut capacity = initial_capacity.max(1).min(cap);
         let mut contents = allocate(capacity)?;
         let mut len = 0;
         loop {
-            match contents.with_bytes_mut(|bytes| reader.read(&mut bytes[len..])) {
-                Ok(0) => return Ok((contents, len)),
+            match contents.with_bytes_mut(|bytes| {
+                let tail = &mut bytes[len..];
+                let read = reader.read(tail)?;
+                if read > tail.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "reader exceeded its buffer"));
+                }
+                if read == 0 {
+                    // Read may have touched bytes beyond the reported count.
+                    tail.zeroize();
+                }
+                Ok(read)
+            }) {
+                Ok(0) => {
+                    contents.len = len;
+                    return Ok((contents, len));
+                }
                 Ok(read) => len += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
@@ -622,7 +679,7 @@ impl GuardedBytes {
                         "input exceeds the guarded read limit",
                     ));
                 }
-                capacity = capacity.checked_mul(2).ok_or_else(unavailable)?.min(cap);
+                capacity = capacity.checked_mul(2).ok_or_else(overflow)?.min(cap);
                 let mut grown = allocate(capacity)?;
                 grown.with_bytes_mut(|bytes| bytes[..len].copy_from_slice(&contents.read()));
                 contents = grown;
@@ -632,6 +689,12 @@ impl GuardedBytes {
 
     /// Move an owned buffer into guarded memory and wipe it, including on allocation failure.
     pub fn try_from_vec(bytes: Vec<u8>) -> Option<Self> {
+        Self::take_vec(bytes).ok()
+    }
+
+    /// Like [`Self::try_from_vec`], with the cause of allocation failure.
+    /// Wipes the source even on failure.
+    pub fn take_vec(bytes: Vec<u8>) -> Result<Self, AllocationError> {
         let bytes = zeroize::Zeroizing::new(bytes);
         Self::try_copy_from_slice(&bytes, Placement::Dedicated(AllocationMode::Fallible))
     }
@@ -639,6 +702,11 @@ impl GuardedBytes {
     /// Allocate a fixed number of zeroed secret bytes for in-place writes.
     /// Returns `None` if the requested size or locked memory is unavailable.
     pub fn try_zeroed(len: usize) -> Option<Self> {
+        Self::allocate(len).ok()
+    }
+
+    /// Allocate zeroed dedicated bytes, preserving the cause of allocation failure.
+    pub fn allocate(len: usize) -> Result<Self, AllocationError> {
         Self::try_allocate(len, Placement::Dedicated(AllocationMode::Fallible), |bytes| {
             bytes.fill(0);
         })
@@ -660,37 +728,43 @@ impl GuardedBytes {
     ///
     /// Returns `None` when locked memory is unavailable, before any byte is written.
     pub fn try_zeroed_transient(len: usize) -> Option<Self> {
+        Self::allocate_transient(len).ok()
+    }
+
+    /// Like [`Self::try_zeroed_transient`], reporting the final allocation error
+    /// if both the arena and dedicated fallback fail.
+    pub fn allocate_transient(len: usize) -> Result<Self, AllocationError> {
         Self::try_allocate(len, Placement::Transient, |bytes| bytes.fill(0))
     }
 
     /// Allocate a zero-filled buffer directly in guarded memory.
     ///
     /// Initialize it under [`Self::with_bytes_mut`] or [`Self::write`].
+    ///
+    /// Aborts if allocation fails.
     pub fn zeroed(len: usize) -> Self {
         Self::try_allocate(len, Placement::Dedicated(AllocationMode::Required), |bytes| {
             bytes.fill(0);
         })
-        .unwrap_or_else(|| abort())
+        .unwrap_or_else(|_| abort())
     }
 
     /// Copy from an existing borrowed secret into guarded storage.
     ///
     /// The owner of the source remains responsible for wiping it.
+    ///
+    /// Aborts if allocation fails.
     pub fn from_slice(secret: &[u8]) -> Self {
-        Self::try_copy_from_slice(secret, Placement::Dedicated(AllocationMode::Required)).unwrap_or_else(|| abort())
+        Self::try_copy_from_slice(secret, Placement::Dedicated(AllocationMode::Required)).unwrap_or_else(|_| abort())
     }
 
-    fn try_copy_from_slice(secret: &[u8], placement: Placement) -> Option<Self> {
+    fn try_copy_from_slice(secret: &[u8], placement: Placement) -> Result<Self, AllocationError> {
         Self::try_allocate(secret.len(), placement, |bytes| bytes.copy_from_slice(secret))
     }
 
-    fn try_allocate(len: usize, placement: Placement, initialize: impl FnOnce(&mut [u8])) -> Option<Self> {
-        // The canary key takes locked memory of its own on first use; a
-        // fallible caller learns of a refusal here, before anything is written.
-        canary::ensure_key(match placement {
-            Placement::Dedicated(mode) => mode,
-            Placement::Transient => AllocationMode::Fallible,
-        })?;
+    fn try_allocate(
+        len: usize, placement: Placement, initialize: impl FnOnce(&mut [u8]),
+    ) -> Result<Self, AllocationError> {
         let region = Storage::allocate(len, placement)?;
         region.seal(len);
 
@@ -726,9 +800,10 @@ impl GuardedBytes {
         #[cfg(any(test, feature = "tracing"))]
         let instance_id = allocated.and_then(|(_, instance_id)| instance_id);
 
-        Some(Self {
+        Ok(Self {
             region,
             len,
+            allocation_len: len,
             active_reads: AtomicU32::new(0),
             resident: false,
             #[cfg(any(test, feature = "tracing"))]
@@ -738,15 +813,9 @@ impl GuardedBytes {
 
     /// Keep this value readable between reads, so reading it makes no syscalls.
     ///
-    /// For a long-lived key that is read on nearly every request, such as a
-    /// hashing pepper: the two page-protection changes per read buy nothing
-    /// when the key is never at rest. A resident value keeps its own mapping,
-    /// guard pages, lock, dump and fork exclusion, canaries and zeroization,
-    /// and its page is mapped read-only except during [`Self::write`]. It
-    /// gives up being inaccessible between reads, so keep keys that are read
-    /// rarely on the default.
-    ///
-    /// A small transient slab slot is already readable for its whole life.
+    /// Dedicated and whole-page storage stay read-only between uses. This
+    /// changes the read policy in place. A small pooled slot remains shared
+    /// and writable even when [`Self::is_resident`] returns true.
     #[must_use]
     pub fn into_resident(mut self) -> Self {
         if !self.resident {
@@ -780,6 +849,12 @@ impl GuardedBytes {
         } else {
             self.region.protect();
         }
+    }
+
+    /// Requested payload space before page rounding. For a reader this includes
+    /// unused capacity and the extra EOF byte. Only [`Self::len`] bytes are exposed.
+    pub fn allocation_len(&self) -> usize {
+        self.allocation_len
     }
 
     /// Number of guarded secret bytes.
@@ -846,7 +921,7 @@ impl GuardedBytes {
     fn verify_read_frame(&self) {
         // SAFETY: the caller holds an active read count on an exposed mapping.
         #[allow(unsafe_code)]
-        let intact = unsafe { self.region.intact(self.len) };
+        let intact = unsafe { self.region.intact(self.allocation_len) };
         if !intact {
             abort();
         }
@@ -904,7 +979,7 @@ impl GuardedBytes {
         self.region.unprotect_write();
 
         #[allow(unsafe_code)]
-        let ok = unsafe { self.region.intact(self.len) };
+        let ok = unsafe { self.region.intact(self.allocation_len) };
         if !ok {
             self.settle();
             abort();
@@ -927,14 +1002,29 @@ impl GuardedBytes {
         f(write.as_bytes_mut())
     }
 
-    /// Zeroize the secret bytes in place without deallocating the guarded region.
+    /// Wipe the bytes in place. Finish all reads before borrowing the buffer mutably.
+    ///
+    /// ```compile_fail,E0502
+    /// let mut bytes = guarded_memory::GuardedBytes::zeroed(8);
+    /// let read = bytes.read();
+    /// bytes.zeroize();
+    /// drop(read);
+    /// ```
+    pub fn zeroize(&mut self) {
+        self.emergency_zeroize();
+    }
+
+    /// Wipe through a shared reference during coordinated shutdown.
+    ///
+    /// # Aborts
+    ///
+    /// Any outstanding read guard, including on another thread, aborts the process.
+    /// Prefer [`Self::zeroize`] for ordinary use.
     ///
     /// The canaries remain intact so subsequent reads return zeroed bytes instead
     /// of tripping corruption detection. This is useful before `process::exit`,
-    /// which does not unwind the stack. A reader must not hold a
-    /// [`GuardedBytesRead`] guard: wiping under one means the owner's accounting
-    /// of its readers is wrong, so the process aborts instead.
-    pub fn zeroize(&self) {
+    /// which does not unwind the stack.
+    pub fn emergency_zeroize(&self) {
         let resting = self.resting_reads();
         self.update_reads(|count| {
             if count != resting {
@@ -947,7 +1037,7 @@ impl GuardedBytes {
 
             #[allow(unsafe_code)]
             unsafe {
-                std::slice::from_raw_parts_mut(self.region.secret_ptr(), self.len).zeroize();
+                std::slice::from_raw_parts_mut(self.region.secret_ptr(), self.allocation_len).zeroize();
             }
 
             self.settle();
@@ -971,7 +1061,7 @@ impl Drop for GuardedBytes {
         self.region.unprotect_write();
 
         #[allow(unsafe_code)]
-        let ok = unsafe { self.region.intact(self.len) };
+        let ok = unsafe { self.region.intact(self.allocation_len) };
 
         if !ok {
             abort();
@@ -979,7 +1069,7 @@ impl Drop for GuardedBytes {
 
         #[allow(unsafe_code)]
         unsafe {
-            self.region.wipe(self.len);
+            self.region.wipe(self.allocation_len);
         }
 
         #[cfg(any(test, feature = "tracing"))]
@@ -994,7 +1084,7 @@ impl Drop for GuardedBytes {
 /// RAII guard returned by [`GuardedBytes::read`].
 ///
 /// While this guard is alive the secret page span is readable. On drop, the
-/// span reverts to no access once the last outstanding read guard is gone.
+/// last outstanding read guard restores the storage's resting access policy.
 #[must_use = "dropping GuardedBytesRead immediately re-protects the guarded secret page"]
 pub struct GuardedBytesRead<'a> {
     bytes: &'a GuardedBytes,
@@ -1087,7 +1177,7 @@ impl DerefMut for GuardedBytesWrite<'_> {
 impl Drop for GuardedBytesWrite<'_> {
     fn drop(&mut self) {
         #[allow(unsafe_code)]
-        let ok = unsafe { self.bytes.region.intact(self.bytes.len) };
+        let ok = unsafe { self.bytes.region.intact(self.bytes.allocation_len) };
         if !ok {
             abort();
         }
@@ -1100,9 +1190,25 @@ impl Drop for GuardedBytesWrite<'_> {
 /// The default length is 32 bytes, preserving the previous symmetric-key shape.
 /// Use `GuardedKey<N>` for larger fixed-size key material such as post-quantum
 /// private keys. For algorithm families with runtime-sized secrets, use
-/// [`GuardedBytes`] directly.
+/// [`GuardedBytes`] directly. Give the constructor a length when the call
+/// has no type context, or use a type annotation for the default.
+///
+/// ```
+/// use guarded_memory::GuardedKey;
+/// let key: GuardedKey = GuardedKey::allocate()?;
+/// let longer = GuardedKey::<64>::allocate()?;
+/// assert_eq!(key.read().len(), 32);
+/// assert_eq!(longer.read().len(), 64);
+/// # Ok::<(), guarded_memory::AllocationError>(())
+/// ```
 pub struct GuardedKey<const N: usize = DEFAULT_KEY_LEN> {
     bytes: GuardedBytes,
+}
+
+impl<const N: usize> fmt::Debug for GuardedKey<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GuardedKey([REDACTED])")
+    }
 }
 
 impl<const N: usize> GuardedKey<N> {
@@ -1117,6 +1223,8 @@ impl<const N: usize> GuardedKey<N> {
 
     /// Copy raw key bytes into a hardened region and zeroize the caller-owned
     /// source buffer in place before returning.
+    ///
+    /// Aborts if allocation fails.
     pub fn new(bytes: &mut [u8; N]) -> Self {
         const { Self::assert_non_zero() };
         Self {
@@ -1127,6 +1235,8 @@ impl<const N: usize> GuardedKey<N> {
     /// Copy a borrowed key directly into guarded storage.
     ///
     /// The owner of the source remains responsible for wiping it.
+    ///
+    /// Aborts if allocation fails.
     pub fn from_slice(bytes: &[u8; N]) -> Self {
         const { Self::assert_non_zero() };
         Self {
@@ -1135,6 +1245,8 @@ impl<const N: usize> GuardedKey<N> {
     }
 
     /// Allocate a zero-filled key directly in guarded memory.
+    ///
+    /// Aborts if allocation fails.
     pub fn zeroed() -> Self {
         const { Self::assert_non_zero() };
         Self {
@@ -1144,9 +1256,14 @@ impl<const N: usize> GuardedKey<N> {
 
     /// Allocate a fixed-size key, returning `None` when locked memory is unavailable.
     pub fn try_zeroed() -> Option<Self> {
+        Self::allocate().ok()
+    }
+
+    /// Like [`Self::try_zeroed`], preserving the cause of allocation failure.
+    pub fn allocate() -> Result<Self, AllocationError> {
         const { Self::assert_non_zero() };
-        Some(Self {
-            bytes: GuardedBytes::try_zeroed(N)?,
+        Ok(Self {
+            bytes: GuardedBytes::allocate(N)?,
         })
     }
 
@@ -1155,9 +1272,14 @@ impl<const N: usize> GuardedKey<N> {
     ///
     /// See [`GuardedBytes::try_zeroed_transient`] for the protections of each slot size. Long-lived keys belong on [`Self::try_zeroed`].
     pub fn try_zeroed_transient() -> Option<Self> {
+        Self::allocate_transient().ok()
+    }
+
+    /// Like [`Self::try_zeroed_transient`], preserving the cause of allocation failure.
+    pub fn allocate_transient() -> Result<Self, AllocationError> {
         const { Self::assert_non_zero() };
-        Some(Self {
-            bytes: GuardedBytes::try_zeroed_transient(N)?,
+        Ok(Self {
+            bytes: GuardedBytes::allocate_transient(N)?,
         })
     }
 
@@ -1200,9 +1322,25 @@ impl<const N: usize> GuardedKey<N> {
         }
     }
 
-    /// Zeroize the key bytes in place without deallocating the guarded region.
-    pub fn zeroize(&self) {
+    /// Wipe the key in place after all reads have finished.
+    ///
+    /// ```compile_fail,E0502
+    /// let mut key = guarded_memory::GuardedKey::<32>::zeroed();
+    /// let read = key.read();
+    /// key.zeroize();
+    /// drop(read);
+    /// ```
+    pub fn zeroize(&mut self) {
         self.bytes.zeroize();
+    }
+
+    /// Wipe a shared key during coordinated shutdown. Prefer [`Self::zeroize`].
+    ///
+    /// # Aborts
+    ///
+    /// Any outstanding read guard, including on another thread, aborts the process.
+    pub fn emergency_zeroize(&self) {
+        self.bytes.emergency_zeroize();
     }
 
     /// Execute `f` with a temporary borrow of the raw key material.
@@ -1272,8 +1410,14 @@ impl<const N: usize> DerefMut for GuardedKeyWrite<'_, N> {
 
 /// UTF-8 secret string in hardened native memory.
 ///
-/// Access requires a scoped [`SecretStr`] guard. `Debug` and generic
-/// serialization are redacted to avoid accidental log/config leakage.
+/// Access requires a scoped [`SecretStr`] guard. Both types redact `Debug`.
+/// The guard's `Display` and `to_string()` expose the text. With the `serde`
+/// feature this type implements `Deserialize` only. Use `#[serde(skip_serializing)]`
+/// to omit a field, or an explicit plaintext adapter for a trusted protocol.
+///
+/// `new`, `From`, `FromStr`, `Default` and `Clone` allocate dedicated storage and
+/// abort on allocation failure. Use [`Self::copy_from_str`] or [`Self::take_string`]
+/// for recoverable allocation errors.
 ///
 /// Equality scans to the longer UTF-8 byte length, using zeroes past the
 /// shorter operand and including both lengths in the result. For a fixed
@@ -1294,7 +1438,12 @@ impl SecretString {
     /// Copy into guarded storage, returning `None` if the OS cannot allocate or lock it.
     /// On Linux, secret memory is preferred, with an explicitly mlocked fallback.
     pub fn try_from_borrowed(value: &str) -> Option<Self> {
-        Some(Self {
+        Self::copy_from_str(value).ok()
+    }
+
+    /// Like [`Self::try_from_borrowed`], preserving the cause of allocation failure.
+    pub fn copy_from_str(value: &str) -> Result<Self, AllocationError> {
+        Ok(Self {
             bytes: GuardedBytes::try_copy_from_slice(value.as_bytes(), Placement::Dedicated(AllocationMode::Fallible))?,
         })
     }
@@ -1304,7 +1453,12 @@ impl SecretString {
     ///
     /// See [`GuardedBytes::try_zeroed_transient`] for the protections of each slot size. Configuration secrets belong on [`Self::try_from_borrowed`].
     pub fn try_from_borrowed_transient(value: &str) -> Option<Self> {
-        Some(Self {
+        Self::copy_from_str_transient(value).ok()
+    }
+
+    /// Like [`Self::try_from_borrowed_transient`], preserving the cause of allocation failure.
+    pub fn copy_from_str_transient(value: &str) -> Result<Self, AllocationError> {
+        Ok(Self {
             bytes: GuardedBytes::try_copy_from_slice(value.as_bytes(), Placement::Transient)?,
         })
     }
@@ -1339,8 +1493,13 @@ impl SecretString {
 
     /// Move an owned string into guarded memory and wipe the source, including on failure.
     pub fn try_from_owned(value: String) -> Option<Self> {
+        Self::take_string(value).ok()
+    }
+
+    /// Like [`Self::try_from_owned`], reporting allocation errors and wiping the source.
+    pub fn take_string(value: String) -> Result<Self, AllocationError> {
         let value = zeroize::Zeroizing::new(value);
-        Self::try_from_borrowed(&value)
+        Self::copy_from_str(&value)
     }
 
     /// Move an owned request credential into the shared locked arena and wipe
@@ -1348,11 +1507,18 @@ impl SecretString {
     ///
     /// See [`Self::try_from_borrowed_transient`] for when to use the arena.
     pub fn try_from_owned_transient(value: String) -> Option<Self> {
+        Self::take_string_transient(value).ok()
+    }
+
+    /// Like [`Self::try_from_owned_transient`], reporting allocation errors and wiping the source.
+    pub fn take_string_transient(value: String) -> Result<Self, AllocationError> {
         let value = zeroize::Zeroizing::new(value);
-        Self::try_from_borrowed_transient(&value)
+        Self::copy_from_str_transient(&value)
     }
 
     /// Move a string into guarded memory.
+    ///
+    /// Aborts if allocation fails.
     pub fn new(secret: impl Into<String>) -> Self {
         Self::from(secret.into())
     }
@@ -1414,7 +1580,21 @@ impl Zeroize for SecretString {
     }
 }
 
-/// Explicit serde adapters for protocols that send the plaintext credential.
+/// Explicit Serde adapters for protocols that send the plaintext credential.
+///
+/// ```
+/// use guarded_memory::SecretString;
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// struct Config {
+///     #[serde(skip_serializing)]
+///     token: SecretString,
+/// }
+/// #[derive(serde::Serialize, serde::Deserialize)]
+/// struct Wire {
+///     #[serde(serialize_with = "guarded_memory::plaintext::serialize")]
+///     token: SecretString,
+/// }
+/// ```
 #[cfg(any(test, feature = "serde"))]
 pub mod plaintext {
     /// Plaintext wire adapter for credentials consumed by the receiving operation.
@@ -1443,10 +1623,12 @@ pub mod plaintext {
     use super::SecretString;
     use serde::Serializer;
 
+    /// Send the full plaintext to the serializer. Use only at a trusted boundary.
     pub fn serialize<S: Serializer>(value: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
         value.with_secret(|text| serializer.serialize_str(text))
     }
 
+    /// Send every list item to the serializer as plaintext.
     pub fn serialize_list<S: Serializer>(values: &[SecretString], serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = serializer.serialize_seq(Some(values.len()))?;
@@ -1456,6 +1638,7 @@ pub mod plaintext {
         seq.end()
     }
 
+    /// Send the plaintext to the serializer when a value is present.
     pub fn serialize_option<S: Serializer>(value: &Option<SecretString>, serializer: S) -> Result<S::Ok, S::Error> {
         match value {
             Some(value) => value.with_secret(|text| serializer.serialize_some(text)),
@@ -1470,7 +1653,7 @@ impl Default for SecretString {
     }
 }
 
-/// Creates an independent dedicated allocation with required lock admission.
+/// Creates an independent dedicated allocation. Aborts if allocation fails.
 /// Request handlers that need an owned copy should use [`SecretString::try_clone_transient`].
 impl Clone for SecretString {
     fn clone(&self) -> Self {
@@ -1543,7 +1726,7 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
-/// Scoped read guard for [`SecretString`].
+/// Scoped read guard for [`SecretString`]. `Debug` redacts the text. `Display` prints it in full.
 #[must_use = "dropping SecretStr immediately re-protects the guarded string page"]
 pub struct SecretStr<'a> {
     read: GuardedBytesRead<'a>,
@@ -1944,6 +2127,18 @@ mod tests {
                     assert!(SecretString::try_from_owned(String::from("sample")).is_none());
                     assert!(SecretString::try_from_owned_transient(String::from("sample")).is_none());
                     assert!(SecretString::try_concat(&["prefix", "sample"]).is_none());
+                    assert!(matches!(
+                        GuardedKey::<32>::allocate(),
+                        Err(AllocationError::LockBudgetExceeded)
+                    ));
+                    assert!(matches!(
+                        GuardedBytes::allocate(usize::MAX),
+                        Err(AllocationError::InvalidLayout)
+                    ));
+                    assert!(matches!(
+                        SecretString::copy_from_str_transient("sample"),
+                        Err(AllocationError::LockBudgetExceeded)
+                    ));
                     assert!(GuardedKey::<32>::try_zeroed().is_none());
                     assert!(GuardedKey::<32>::try_zeroed_transient().is_none());
                     assert!(GuardedKey::<4896>::try_zeroed_transient().is_none());
@@ -2362,7 +2557,7 @@ mod tests {
     #[test]
     fn panicking_subscriber_cannot_interrupt_emergency_zeroize() {
         let guarded = GuardedBytes::from_vec(vec![0xa5; 32]);
-        tracing::subscriber::with_default(PANICKING_SUBSCRIBER, || guarded.zeroize());
+        tracing::subscriber::with_default(PANICKING_SUBSCRIBER, || guarded.emergency_zeroize());
         assert_eq!(guarded.read().as_bytes(), &[0; 32]);
     }
 
@@ -2599,7 +2794,7 @@ mod tests {
             "zeroize_under_read" => {
                 let value = GuardedBytes::from_slice(b"never wipe under a reader");
                 let _read = value.read();
-                value.zeroize();
+                value.emergency_zeroize();
                 escaped("zeroize under a read guard");
             }
             other => {
@@ -3200,7 +3395,7 @@ mod tests {
     #[test]
     fn guarded_bytes_zeroize_preserves_canaries() {
         let mut source = b"clear me".to_vec();
-        let guarded = GuardedBytes::new(&mut source);
+        let mut guarded = GuardedBytes::new(&mut source);
         guarded.zeroize();
         assert_eq!(guarded.read().as_bytes(), vec![0u8; 8].as_slice());
     }
@@ -3438,7 +3633,7 @@ mod tests {
             worker.join().expect("reader thread");
         }
         assert_eq!(guarded.region.access(), platform::Access::None);
-        guarded.zeroize();
+        guarded.emergency_zeroize();
         assert_eq!(guarded.read().as_bytes(), &[0u8; 40]);
     }
 

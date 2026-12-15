@@ -87,7 +87,7 @@ fn populate_secret_span(span: usize, mut fill: impl FnMut(usize, usize) -> io::R
 ///
 /// Both allocation modes prefer `memfd_secret`. Fallible allocation can fall back to `mlock`.
 #[allow(unsafe_code)]
-pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMode) -> Option<GuardedRegion> {
+pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMode) -> std::io::Result<GuardedRegion> {
     #[allow(unsafe_code)]
     fn alloc_secret_region(
         fd: libc::c_int, page_size: usize, payload_span_len: usize, total_len: usize,
@@ -134,7 +134,7 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
     }
 
     #[allow(unsafe_code)]
-    fn alloc_mmap_region(page_size: usize, payload_span_len: usize, total_len: usize) -> Option<*mut u8> {
+    fn alloc_mmap_region(page_size: usize, payload_span_len: usize, total_len: usize) -> io::Result<*mut u8> {
         unsafe {
             let span = libc::mmap(
                 std::ptr::null_mut(),
@@ -145,16 +145,17 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
                 0,
             );
             if span == libc::MAP_FAILED {
-                return None;
+                return Err(io::Error::last_os_error());
             }
 
             let key_page = span.cast::<u8>().add(page_size);
             if libc::mprotect(key_page.cast(), payload_span_len, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+                let error = io::Error::last_os_error();
                 libc::munmap(span, total_len);
-                return None;
+                return Err(error);
             }
 
-            Some(span.cast::<u8>())
+            Ok(span.cast::<u8>())
         }
     }
 
@@ -164,7 +165,8 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
     }
 
     let ps = page_size();
-    let (payload_span_len, total) = super::guarded_region_layout(payload_len, ps)?;
+    let (payload_span_len, total) =
+        super::guarded_region_layout(payload_len, ps).ok_or(std::io::ErrorKind::InvalidInput)?;
 
     let exclude_from_fork = |base: *mut u8| {
         let key_page = unsafe { base.add(ps) };
@@ -219,8 +221,9 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
         let base = alloc_mmap_region(ps, payload_span_len, total)?;
         let key_page = unsafe { base.add(ps) };
         if unsafe { libc::mlock(key_page.cast(), payload_span_len) } != 0 {
+            let error = io::Error::last_os_error();
             cleanup_failed_region(base, total);
-            return None;
+            return Err(error);
         }
         // Secretmem is excluded from core dumps by the kernel. Anonymous
         // mappings require their own protection, independent of process hardening.
@@ -237,7 +240,7 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
         key_page,
         payload_span_len,
     };
-    Some(if using_secret {
+    Ok(if using_secret {
         GuardedRegion::secretmem(span)
     } else {
         GuardedRegion::anonymous(span)
@@ -570,9 +573,9 @@ mod tests {
     fn rejects_near_max_payload_len() {
         // A payload length near usize::MAX must not silently wrap the
         // page-alignment multiplication to a small value – the function must
-        // return None rather than allocate an undersized region.
+        // return an error before allocating an undersized region.
         assert!(
-            alloc_guarded_region(usize::MAX - 32, crate::AllocationMode::Required).is_none(),
+            alloc_guarded_region(usize::MAX - 32, crate::AllocationMode::Required).is_err(),
             "near-max payload must be rejected, not wrapped"
         );
         // The same for a reservation: too many pages for their bytes to be
@@ -587,8 +590,8 @@ mod tests {
     #[test]
     fn guarded_region_is_excluded_from_core_dumps() -> Result<(), &'static str> {
         let allocate = || alloc_guarded_region(64, crate::AllocationMode::Fallible);
-        let preferred = allocate().ok_or("preferred allocation must succeed")?;
-        let fallback = crate::fuzzing::with_mmap_fallback(allocate).ok_or("fallback allocation must succeed")?;
+        let preferred = allocate().map_err(|_| "preferred allocation must succeed")?;
+        let fallback = crate::fuzzing::with_mmap_fallback(allocate).map_err(|_| "fallback allocation must succeed")?;
         assert!(!fallback.secret);
         for region in [preferred, fallback] {
             let flags = vm_flags_for_address(region.payload_ptr() as usize);

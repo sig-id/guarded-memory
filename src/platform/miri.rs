@@ -208,9 +208,9 @@ impl GuardedRegion {
     }
 }
 
-pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> Option<GuardedRegion> {
-    Some(GuardedRegion {
-        span: new_span(payload_len)?,
+pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> std::io::Result<GuardedRegion> {
+    Ok(GuardedRegion {
+        span: new_span(payload_len).ok_or(std::io::ErrorKind::InvalidInput)?,
     })
 }
 

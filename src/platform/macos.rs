@@ -114,14 +114,15 @@ fn set_core_limit_to_zero() -> io::Result<()> {
 ///
 /// macOS has no `memfd_secret(2)`; the region is always an anonymous `mmap`.
 #[allow(unsafe_code)]
-pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> Option<GuardedRegion> {
+pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> std::io::Result<GuardedRegion> {
     /// Unmapping also drops the page lock, so no `munlock` is needed first.
     fn cleanup_failed_region(base: *mut u8, total_len: usize) {
         let _ = unmap(base, total_len);
     }
 
     let ps = page_size();
-    let (payload_span_len, total) = super::guarded_region_layout(payload_len, ps)?;
+    let (payload_span_len, total) =
+        super::guarded_region_layout(payload_len, ps).ok_or(std::io::ErrorKind::InvalidInput)?;
 
     // The dump-exclusion invariant is per-region on Linux (MADV_DONTDUMP) but
     // can only be process-wide here, so allocation enforces it directly:
@@ -138,13 +139,14 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationM
             0,
         );
         if span == libc::MAP_FAILED {
-            return None;
+            return Err(io::Error::last_os_error());
         }
 
         let key_page = span.cast::<u8>().add(ps);
         if libc::mprotect(key_page.cast(), payload_span_len, libc::PROT_READ | libc::PROT_WRITE) != 0 {
+            let error = io::Error::last_os_error();
             libc::munmap(span, total);
-            return None;
+            return Err(error);
         }
 
         span.cast::<u8>()
@@ -155,8 +157,9 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationM
     // Lock the key page into RAM so it never reaches swap.
     let ret = unsafe { libc::mlock(key_page.cast(), payload_span_len) };
     if ret != 0 {
+        let error = io::Error::last_os_error();
         cleanup_failed_region(base, total);
-        return None;
+        return Err(error);
     }
 
     // Prevent key material from being inherited by forked children. The child
@@ -168,7 +171,7 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationM
         std::process::abort();
     }
 
-    Some(GuardedRegion::anonymous(PageSpan {
+    Ok(GuardedRegion::anonymous(PageSpan {
         key_page,
         payload_span_len,
     }))
@@ -327,9 +330,9 @@ mod tests {
     fn rejects_near_max_payload_len() {
         // A payload length near usize::MAX must not silently wrap the
         // page-alignment multiplication to a small value – the function must
-        // return None rather than allocate an undersized region.
+        // return an error before allocating an undersized region.
         assert!(
-            alloc_guarded_region(usize::MAX - 32, crate::AllocationMode::Required).is_none(),
+            alloc_guarded_region(usize::MAX - 32, crate::AllocationMode::Required).is_err(),
             "near-max payload must be rejected, not wrapped"
         );
     }
@@ -339,7 +342,7 @@ mod tests {
     /// same process, which is why the notice is tested in a child instead.
     #[test]
     fn allocation_enforces_zero_core_limit() -> Result<(), &'static str> {
-        let Some(region) = alloc_guarded_region(32, crate::AllocationMode::Required) else {
+        let Ok(region) = alloc_guarded_region(32, crate::AllocationMode::Required) else {
             return Err("allocation must succeed");
         };
         let mut limit = libc::rlimit {
@@ -445,7 +448,7 @@ mod tests {
 
     #[test]
     fn guarded_key_page_is_not_inherited_on_fork() -> Result<(), &'static str> {
-        let Some(region) = alloc_guarded_region(64, crate::AllocationMode::Required) else {
+        let Ok(region) = alloc_guarded_region(64, crate::AllocationMode::Required) else {
             return Err("allocation must succeed");
         };
 

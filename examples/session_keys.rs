@@ -9,8 +9,8 @@ struct SessionKeys {
     outbound: [u8; 32],
 }
 
-fn main() -> Result<(), getrandom::Error> {
-    let mut keys = Guarded::<SessionKeys>::zeroed();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut keys = Guarded::<SessionKeys>::allocate()?;
     keys.with_mut(|record| getrandom::fill(record.as_mut_bytes()))?;
     keys.with(|record| {
         // Pass each borrowed field to its consumer here.

@@ -10,7 +10,10 @@ documentation = "https://docs.rs/guarded-memory"
 readme = "README.md"
 keywords = ["mlock", "zeroize", "memfd_secret", "secrets", "memory"]
 categories = ["memory-management", "cryptography"]
-include = ["src/**", "tests/**", "examples/**", "benches/**", "README.md", "LICENSE-*", "CHANGELOG.md", "clippy.toml", "Cargo.toml"]
+include = [
+    "/src/**", "/tests/**", "/examples/**", "/benches/**", "/scripts/check-readme.sh",
+    "/README.md", "/LICENSE-*", "/CHANGELOG.md", "/clippy.toml", "/Cargo.toml",
+]
 
 [features]
 default = ["metrics", "serde", "tracing"]

@@ -213,24 +213,30 @@ pub fn check(scenario: &Scenario, initial_capacity: usize, limit: Option<usize>)
                 })
             });
         let verdict = match (result, expected.refusal) {
-            (Ok((value, len)), None) => {
+            (Ok((mut value, len)), None) => {
                 let Outcome {
                     len: wanted, capacity, ..
                 } = expected;
                 accounted.and_then(|()| {
+                    if len != wanted || value.len() != wanted {
+                        return Err(format!(
+                            "reported {len} and exposed {} of {wanted} input bytes",
+                            value.len()
+                        ));
+                    }
+                    if value.allocation_len() != capacity + 1 {
+                        return Err(format!(
+                            "the allocation holds {} bytes, expected {}",
+                            value.allocation_len(),
+                            capacity + 1
+                        ));
+                    }
+                    if !value.with_bytes(|bytes| bytes == &scenario.input[..len]) {
+                        return Err("the exposed bytes differ from the input".to_owned());
+                    }
+                    // Only the test oracle can inspect the private tail.
+                    value.len = value.allocation_len();
                     value.with_bytes(|bytes| {
-                        if len != wanted {
-                            return Err(format!("read {len} bytes, the input holds {wanted}"));
-                        }
-                        if bytes.len() != capacity + 1 {
-                            return Err(format!(
-                                "the region holds {} bytes, the rule gives {capacity}",
-                                bytes.len() - 1
-                            ));
-                        }
-                        if bytes[..len] != scenario.input[..len] {
-                            return Err("the guarded prefix differs from the input".to_owned());
-                        }
                         if !bytes[len..].iter().all(|&byte| byte == 0) {
                             return Err("the sentinel bytes past the prefix are not zero".to_owned());
                         }
