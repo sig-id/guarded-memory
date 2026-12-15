@@ -2209,14 +2209,29 @@ mod tests {
                     }
                 }
             }
+            "deny_mlockall" => {
+                refuse_with_eperm(libc::SYS_mlockall, None);
+                let error = lock_all_memory().expect_err("process-wide locking was denied");
+                let raw = std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<std::io::Error>())
+                    .and_then(std::io::Error::raw_os_error);
+                assert_eq!(raw, Some(libc::EPERM));
+                // Anonymous mappings must carry the lock flag. Secret memory
+                // can be unswappable without that flag on newer kernels.
+                let guarded = fuzzing::with_mmap_fallback(GuardedKey::<32>::zeroed);
+                let address = guarded.read().as_bytes().as_ptr().addr();
+                assert!(mapping_of(address).1.split_whitespace().any(|flag| flag == "lo"));
+                eprintln!("HARDEN-CHILD: guarded page locked after {error}");
+            }
             // A process that locks all future mappings must not have the
             // pool's address reservation charged to its locked-memory limit:
             // only pages in use may count.
             "arena_under_mlockall" => {
-                if lock_all_memory().is_err() {
-                    eprintln!("HARDEN-CHILD: arena reservation check skipped (mlockall unavailable)");
-                    std::process::exit(0);
-                }
+                lock_all_memory().expect("this test requires enough RLIMIT_MEMLOCK for mlockall");
+                // Check an ordinary writable mapping before allocating any guarded pages.
+                let stack_byte = 0u8;
+                let (permissions, flags) = mapping_of(std::ptr::from_ref(&stack_byte).addr());
+                assert!(permissions.starts_with("rw") && flags.split_whitespace().any(|flag| flag == "lo"));
                 let locked_kb = || {
                     let status = std::fs::read_to_string("/proc/self/status").unwrap();
                     let line = status.lines().find_map(|line| line.strip_prefix("VmLck:")).unwrap();
@@ -2366,13 +2381,16 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    #[cfg_attr(miri, ignore = "native syscalls and subprocesses are outside the Miri model")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
+    #[ignore = "requires a process-wide lock budget, run separately in native Linux CI"]
     fn pool_reservation_is_not_charged_to_a_process_that_locks_all_memory() {
         let output = run_child("tests::harden_process_child_entry", HARDEN_MODE, "arena_under_mlockall");
         let stderr = child_report(&output);
-        assert!(stderr.contains("arena reservation"), "{stderr}");
+        assert!(
+            stderr.contains("HARDEN-CHILD: arena reservation not charged ("),
+            "{stderr}"
+        );
     }
 
     /// Required-protection failure must fail closed: an external policy that
@@ -2414,98 +2432,16 @@ mod tests {
         }
     }
 
-    /// The process-wide no-swap policy must actually lock pages, not merely
-    /// return success. Runs in an isolated child (mlockall is process-global).
-    ///
-    /// With a sufficient memlock budget the child asserts that ordinary
-    /// writable mappings carry the `lo` (locked) VmFlag afterwards. Under a
-    /// constrained budget (common in test environments: 8 MiB hard limits) the
-    /// call must fail closed with a resource/permission error while per-region
-    /// guarded pages stay unswappable – proving the locking machinery
-    /// itself, not just a ulimit.
+    /// Exercise the refusal path independently of the host's lock budget.
+    /// Per-region locking must still work when the process-wide request fails.
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore = "native syscalls and subprocesses are outside the Miri model")]
     #[test]
-    fn lock_all_memory_locks_pages_in_isolated_child() {
-        const CHILD_ENV: &str = "GUARDED_MEMORY_LOCK_CHILD";
-        if std::env::var(CHILD_ENV).is_ok() {
-            match lock_all_memory() {
-                Ok(()) => {
-                    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read smaps");
-                    let mut current_rw = false;
-                    let mut locked_rw_mappings = 0usize;
-                    for line in smaps.lines() {
-                        if line.starts_with("VmFlags:") {
-                            if current_rw && line.split_whitespace().any(|flag| flag == "lo") {
-                                locked_rw_mappings += 1;
-                            }
-                            current_rw = false;
-                        } else if line.contains(" rw-p ") {
-                            current_rw = true;
-                        }
-                    }
-                    if locked_rw_mappings == 0 {
-                        eprintln!("HARDEN-CHILD: no writable mapping carries the locked VmFlag");
-                        std::process::exit(1);
-                    }
-                    eprintln!("HARDEN-CHILD: {locked_rw_mappings} writable mappings locked");
-                }
-                Err(error) => {
-                    // Constrained memlock budget: the process-wide policy must
-                    // fail closed rather than silently leave pages pageable,
-                    // with the OS error on the chain the caller reads.
-                    let raw = std::error::Error::source(&error)
-                        .and_then(|source| source.downcast_ref::<std::io::Error>())
-                        .and_then(std::io::Error::raw_os_error)
-                        .unwrap_or(0);
-                    if raw != libc::ENOMEM && raw != libc::EPERM {
-                        eprintln!("HARDEN-CHILD: unexpected lock_all_memory error: {error}");
-                        std::process::exit(1);
-                    }
-                    // Anonymous pages must carry `lo`; secretmem is inherently
-                    // unswappable and newer kernels do not mark its VMA locked.
-                    // Verify the actual backing, not just allocation metadata.
-                    let mut source = [0x77u8; 32];
-                    let guarded = GuardedKey::new(&mut source);
-                    let address = guarded.read().as_bytes().as_ptr() as usize;
-                    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read smaps");
-                    let mut in_mapping = false;
-                    let mut locked = false;
-                    let mut secretmem = false;
-                    for line in smaps.lines() {
-                        if let Some((start, end)) = parse_smaps_range(line) {
-                            in_mapping = start <= address && address < end;
-                            secretmem = in_mapping && line.ends_with("/secretmem (deleted)");
-                            continue;
-                        }
-                        if in_mapping && line.starts_with("VmFlags:") {
-                            locked = line.split_whitespace().any(|flag| flag == "lo");
-                            break;
-                        }
-                    }
-                    if !locked && !secretmem {
-                        eprintln!("HARDEN-CHILD: guarded key page is not locked under a constrained budget");
-                        std::process::exit(1);
-                    }
-                    eprintln!(
-                        "HARDEN-CHILD: process-wide lock unavailable (errno {raw}); guarded page locked; reported as: {error}"
-                    );
-                }
-            }
-            std::process::exit(0);
-        }
-
-        let output = run_child("tests::lock_all_memory_locks_pages_in_isolated_child", CHILD_ENV, "1");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success()
-                && (stderr.contains("writable mappings locked") || stderr.contains("guarded page locked")),
-            "child must verify actual page locking:\n{stderr}"
-        );
-        if stderr.contains("process-wide lock unavailable") {
-            // The refusal is reported to the caller, with the kernel's reason.
-            assert!(stderr.contains("locking all process memory failed"), "{stderr}");
-        }
+    fn guarded_pages_stay_locked_when_process_lock_is_refused() {
+        let output = run_child("tests::harden_process_child_entry", HARDEN_MODE, "deny_mlockall");
+        let stderr = child_report(&output);
+        assert!(stderr.contains("guarded page locked"), "{stderr}");
+        assert!(stderr.contains("locking all process memory failed"), "{stderr}");
     }
 
     struct TestSubscriber(fn());
@@ -2606,6 +2542,8 @@ mod tests {
         let mut source = [0x5au8; 16];
         let mut guarded = GuardedBytes::new(&mut source);
         assert_eq!(source, [0u8; 16]);
+        #[cfg(all(target_os = "linux", not(miri)))]
+        let address = guarded.read().as_bytes().as_ptr().addr();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             guarded.with_bytes_mut(|bytes| {
                 let _ = bytes;
@@ -2613,7 +2551,25 @@ mod tests {
             });
         }));
         assert!(result.is_err(), "the user closure panic must propagate");
+        #[cfg(all(target_os = "linux", not(miri)))]
+        assert!(mapping_of(address).0.starts_with("---"));
         assert_eq!(guarded.read().as_bytes(), &[0x5au8; 16]);
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn typed_record_is_inaccessible_immediately_after_unwind() {
+        let mut record = Guarded::<[u8; 32]>::zeroed();
+        let address = record.with(|bytes| bytes.as_ptr().addr());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            record.with_mut(|bytes| {
+                bytes[0] = 17;
+                panic!("interrupted write");
+            });
+        }));
+        assert!(result.is_err());
+        assert!(mapping_of(address).0.starts_with("---"));
+        record.with(|bytes| assert_eq!(bytes[0], 17));
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]

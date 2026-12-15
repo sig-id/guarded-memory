@@ -118,6 +118,9 @@ branches in the byte loop. Timing still depends on public lengths, storage,
 the compiler and hardware. This crate cannot defend against a compromised
 kernel or arbitrary code execution inside the process.
 
+Report security concerns privately using the
+[security policy](https://github.com/sig-id/guarded-memory/blob/main/SECURITY.md).
+
 ## Features
 
 The three default features are independent. `serde` enables deserialization
@@ -176,6 +179,8 @@ cargo doc --locked --no-deps --all-features
 
 The [release checklist](https://github.com/sig-id/guarded-memory/blob/main/RELEASING.md)
 covers archived tests, the feature matrix and the crates.io dry run.
+On Linux the normal suite skips one test that requires process-wide
+locking. The native workflow runs it separately with a higher lock limit.
 The `fuzz/` workspace contains lifecycle, bounded input and secret string
 harnesses. Run one with `cargo +nightly fuzz run memguard_lifecycle`.
 
