@@ -29,6 +29,8 @@ pub(super) use macos::{alloc_guarded_region, harden_process, lock_all_memory, re
 
 #[cfg(all(windows, not(miri)))]
 mod windows;
+#[cfg(all(test, windows, not(miri)))]
+pub(crate) use windows::prepare_pool_test_working_set;
 #[cfg(all(windows, not(miri)))]
 pub(super) use windows::{alloc_guarded_region, harden_process, reserve_arena};
 

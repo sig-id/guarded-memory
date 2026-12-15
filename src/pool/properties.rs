@@ -73,6 +73,8 @@ fn fill(slot: &mut Slot, byte: u8) {
 /// the sequence has drained.
 #[test]
 fn live_slots_keep_their_bytes_and_come_back_zeroed_under_any_sequence() {
+    #[cfg(all(windows, not(miri)))]
+    platform::prepare_pool_test_working_set();
     let most = ops(240).max(4);
     let _serial = LARGEST_CLASS.lock().expect("the largest class's lock");
     proptest!(
