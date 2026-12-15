@@ -2,10 +2,22 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **Rust API** — Replace `ProcessHardening::ptrace_scope_restricted` with
+  `ProcessHardening::ptracer_exception_cleared` in field accesses, struct
+  literals and destructuring patterns.
+- **Linux tracing** — Update log queries, dashboards and alerts that use
+  `yama_ok` to read `ptracer_exception_cleared` instead.
+
+Both fields report whether Linux accepted the request to clear a Yama
+ptracer exception. A value of `true` does not establish which system-wide
+ptrace policy is active. The Rust field is always `false` on macOS and Windows.
+
+### Fixes
+
 - Serialize canary initialization and reclaim idle pool pages under memory pressure.
 - Bound native layouts by `isize::MAX` and run macOS tracing outside initialization locks.
-- Rename `ProcessHardening::ptrace_scope_restricted` to `ptracer_exception_cleared`
-  to describe the successful Linux operation. The trace field replaces `yama_ok`.
 - Isolate parallel allocator tests and make the source-wipe tests portable to Windows.
 
 ## 1.0.0
