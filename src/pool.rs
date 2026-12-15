@@ -1088,8 +1088,7 @@ mod tests {
                 "class {class}: unused tail"
             );
             assert!(chunk.is_pristine(class), "class {class}: a fresh page");
-            drop(chunk);
-            release_page(page, base);
+            release_chunk(class, chunk);
         }
     }
 

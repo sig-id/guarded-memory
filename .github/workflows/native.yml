@@ -1,0 +1,58 @@
+name: Native memory checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: nextest@0.9.136
+      - name: Record native environment
+        run: |
+          git rev-parse HEAD
+          uname -a
+          rustc -Vv
+          cargo -V
+          cargo nextest --version
+      - name: Default features
+        run: |
+          cargo nextest archive --locked --lib --test guarded_api --test guarded_read --test source_wipe --archive-file target/full.tar.zst
+          cargo nextest run --archive-file target/full.tar.zst --no-fail-fast --no-tests fail
+          cargo test --locked --doc
+      - name: Require process-wide locking and verify pool accounting
+        if: runner.os == 'Linux'
+        run: |
+          # Adjust only this step's memory-lock limit. Tests run as the runner user.
+          sudo prlimit --pid "$$" --memlock=536870912:536870912
+          ulimit -l
+          cargo nextest run --archive-file target/full.tar.zst --run-ignored only --no-tests fail \
+            -E 'test(=tests::pool_reservation_is_not_charged_to_a_process_that_locks_all_memory)'
+      - name: No default features
+        run: |
+          cargo nextest archive --locked --no-default-features --test guarded_api --test guarded_read --test source_wipe --archive-file target/minimal.tar.zst
+          cargo nextest run --archive-file target/minimal.tar.zst --no-fail-fast --no-tests fail
+          cargo test --locked --doc --no-default-features

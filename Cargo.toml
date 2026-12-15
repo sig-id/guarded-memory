@@ -12,7 +12,7 @@ keywords = ["mlock", "zeroize", "memfd_secret", "secrets", "memory"]
 categories = ["memory-management", "cryptography"]
 include = [
     "/src/**", "/tests/**", "/examples/**", "/benches/**", "/scripts/check-readme.sh",
-    "/README.md", "/LICENSE-*", "/CHANGELOG.md", "/clippy.toml", "/Cargo.toml",
+    "/README.md", "/SECURITY.md", "/LICENSE-*", "/CHANGELOG.md", "/clippy.toml", "/Cargo.toml",
 ]
 
 [features]

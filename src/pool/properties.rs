@@ -14,7 +14,7 @@ use crate::properties::{config, ops};
 
 use super::{
     Arena, Chunk, LARGEST_CLASS, RETAINED_SPAN_PAGES, SLOT_CAPACITIES, Slot, SpanAllocation, all_free, allocate,
-    commit_page, release_page, slots_per_chunk,
+    commit_page, release_chunk, slots_per_chunk,
 };
 use crate::platform;
 
@@ -73,6 +73,8 @@ fn fill(slot: &mut Slot, byte: u8) {
 /// the sequence has drained.
 #[test]
 fn live_slots_keep_their_bytes_and_come_back_zeroed_under_any_sequence() {
+    #[cfg(all(windows, not(miri)))]
+    platform::prepare_pool_test_working_set();
     let most = ops(240).max(4);
     let _serial = LARGEST_CLASS.lock().expect("the largest class's lock");
     proptest!(
@@ -305,8 +307,7 @@ fn a_fresh_chunk_is_pristine_under_every_single_byte_change() {
                 *base.as_ptr().add(at) ^= flip;
             }
             prop_assert!(chunk.is_pristine(class));
-            drop(chunk);
-            release_page(page, base);
+            release_chunk(class, chunk);
         }
     );
 }

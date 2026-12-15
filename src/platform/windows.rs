@@ -37,6 +37,12 @@ struct SystemInfo {
 #[allow(unsafe_code)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    #[cfg(test)]
+    #[link_name = "GetCurrentProcess"]
+    fn get_current_process() -> *mut c_void;
+    #[cfg(test)]
+    #[link_name = "SetProcessWorkingSetSize"]
+    fn set_process_working_set_size(process: *mut c_void, minimum: usize, maximum: usize) -> Bool;
     #[link_name = "GetSystemInfo"]
     fn get_system_info(system_info: *mut SystemInfo);
     #[link_name = "SetErrorMode"]
@@ -53,6 +59,22 @@ unsafe extern "system" {
     fn virtual_protect(address: *mut c_void, size: usize, new_protect: Dword, old_protect: *mut Dword) -> Bool;
     #[link_name = "VirtualUnlock"]
     fn virtual_unlock(address: *mut c_void, size: usize) -> Bool;
+}
+
+/// VirtualLock's budget comes from the process minimum working set. The pool
+/// property can hold 120 pages plus cached chunks and the canary key at once.
+#[cfg(test)]
+#[allow(unsafe_code)]
+pub(crate) fn prepare_pool_test_working_set() {
+    const MIB: usize = 1024 * 1024;
+    // SAFETY: the pseudo-handle is valid for this test process and needs no close.
+    let ok = unsafe { set_process_working_set_size(get_current_process(), 2 * MIB, 32 * MIB) };
+    assert_ne!(
+        ok,
+        0,
+        "setting pool test working set failed: {}",
+        std::io::Error::last_os_error()
+    );
 }
 
 /// Backing name of a region.

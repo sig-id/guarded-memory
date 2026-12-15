@@ -93,7 +93,6 @@ fn a_fresh_chunk_is_pristine_until_any_one_of_its_bytes_changes() {
             }
         }
         assert!(chunk.is_pristine(class), "class {class}: restored");
-        drop(chunk);
-        release_page(page, base);
+        release_chunk(class, chunk);
     }
 }

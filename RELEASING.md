@@ -6,6 +6,13 @@ Linux, macOS and Windows. The example commands below use a POSIX shell
 and require cargo-nextest. The Linux tests exercise real page locks,
 process limits and fork behavior in isolated child processes.
 
+Check the [native workflow](.github/workflows/native.yml) for the release
+commit. Record the run URL, revision, OS, Rust version, features and any
+skipped checks with the release results. Require passing Linux, macOS and
+Windows jobs. Confirm that the separate Linux process-wide locking step ran
+one test successfully. The ordinary suite reports this test as ignored
+because it requires enough locked memory for the entire test process.
+
 ```sh
 set -eu
 nix develop .#msrv -c cargo check --locked --lib --no-default-features
@@ -25,6 +32,11 @@ do
 done
 cargo nextest archive --locked --lib --test guarded_api --test guarded_read --test source_wipe --archive-file target/full.tar.zst
 cargo nextest run --archive-file target/full.tar.zst -E 'package(guarded-memory)'
+if [ "$(uname -s)" = Linux ]; then
+  # Use a runner with a sufficient memlock limit (CI uses 512 MiB).
+  cargo nextest run --archive-file target/full.tar.zst --run-ignored only --no-tests fail \
+    -E 'test(=tests::pool_reservation_is_not_charged_to_a_process_that_locks_all_memory)'
+fi
 cargo nextest archive --locked --no-default-features --test guarded_api --test guarded_read --test source_wipe --archive-file target/minimal.tar.zst
 cargo nextest run --archive-file target/minimal.tar.zst -E 'package(guarded-memory)'
 cargo check --manifest-path fuzz/Cargo.toml --locked --bins
