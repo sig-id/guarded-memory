@@ -7,12 +7,12 @@ between uses. Moving a Rust handle leaves the underlying memory in place.
 ## Quick start
 
 The library requires Rust 1.85 or later and the standard library. To run the
-examples from a checkout, see [Development](#development). This example
-uses the current main branch for the unreleased allocation API.
+examples from a checkout, see [Development](#development). If you use 1.x,
+review the [migration notes](https://github.com/sig-id/guarded-memory/blob/v2.0.0/CHANGELOG.md#breaking-changes).
 
 ```toml
 [dependencies]
-guarded-memory = { git = "https://github.com/sig-id/guarded-memory.git", branch = "main" }
+guarded-memory = "2.0.0"
 getrandom = "0.4"
 ```
 

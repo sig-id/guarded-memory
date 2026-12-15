@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "guarded-memory"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "criterion",
  "getrandom 0.4.4",
