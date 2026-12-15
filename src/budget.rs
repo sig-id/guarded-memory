@@ -131,17 +131,11 @@ impl std::ops::Deref for Region {
 
 impl Region {
     pub(crate) fn allocate(payload: usize, mode: AllocationMode, placement: ChargeKind) -> Option<Self> {
-        let allocate = || {
-            let (span, _) = platform::guarded_region_layout(payload, platform::page_size())?;
-            let reservation = charge(span, placement)?;
-            Some(Self {
-                mapping: platform::alloc_guarded_region(payload, mode)?,
-                _charge: reservation,
-            })
-        };
-        allocate().or_else(|| {
-            failed(placement);
-            None
+        let (span, _) = platform::guarded_region_layout(payload, platform::page_size())?;
+        let reservation = charge(span, placement)?;
+        Some(Self {
+            mapping: platform::alloc_guarded_region(payload, mode)?,
+            _charge: reservation,
         })
     }
 }

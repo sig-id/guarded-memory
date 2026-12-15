@@ -1,9 +1,8 @@
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::Access;
-#[cfg(any(test, feature = "tracing"))]
-use super::native::safe_debug;
 use super::native::{Arena, GuardedRegion, PageSpan, page_size};
 
 /// Backing name of a region that is not `memfd_secret`.
@@ -94,18 +93,9 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
         fd: libc::c_int, page_size: usize, payload_span_len: usize, total_len: usize,
     ) -> Option<*mut u8> {
         unsafe {
-            if libc::ftruncate(fd, payload_span_len as libc::off_t) != 0 {
-                let _ret = libc::close(fd);
-                #[cfg(any(test, feature = "tracing"))]
-                if _ret != 0 {
-                    safe_debug(|| {
-                        tracing::debug!(
-                            "close({}) failed after ftruncate: {} (non-fatal, fd freed on Linux 5.x+)",
-                            fd,
-                            std::io::Error::last_os_error()
-                        );
-                    });
-                }
+            // SAFETY: try_memfd_secret returned a fresh descriptor and transferred ownership.
+            let fd = OwnedFd::from_raw_fd(fd);
+            if libc::ftruncate(fd.as_raw_fd(), payload_span_len as libc::off_t) != 0 {
                 return None;
             }
 
@@ -118,17 +108,6 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
                 0,
             );
             if span == libc::MAP_FAILED {
-                let _ret = libc::close(fd);
-                #[cfg(any(test, feature = "tracing"))]
-                if _ret != 0 {
-                    safe_debug(|| {
-                        tracing::debug!(
-                            "close({}) failed after mmap: {} (non-fatal, fd freed on Linux 5.x+)",
-                            fd,
-                            std::io::Error::last_os_error()
-                        );
-                    });
-                }
                 return None;
             }
 
@@ -138,22 +117,12 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
                 payload_span_len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
+                fd.as_raw_fd(),
                 0,
             );
             // Closing the descriptor ends only descriptor inheritance. The shared mapping remains
             // inheritable until MADV_DONTFORK succeeds below.
-            let _ret = libc::close(fd);
-            #[cfg(any(test, feature = "tracing"))]
-            if _ret != 0 {
-                safe_debug(|| {
-                    tracing::debug!(
-                        "close({}) failed: {} (non-fatal, fd freed on Linux 5.x+)",
-                        fd,
-                        std::io::Error::last_os_error()
-                    );
-                });
-            }
+            drop(fd);
 
             if mapped == libc::MAP_FAILED || mapped != key_page.cast() {
                 libc::munmap(span, total_len);
@@ -251,10 +220,7 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
         let key_page = unsafe { base.add(ps) };
         if unsafe { libc::mlock(key_page.cast(), payload_span_len) } != 0 {
             cleanup_failed_region(base, total);
-            if mode == crate::AllocationMode::Fallible {
-                return None;
-            }
-            std::process::abort();
+            return None;
         }
         // Secretmem is excluded from core dumps by the kernel. Anonymous
         // mappings require their own protection, independent of process hardening.
@@ -291,12 +257,11 @@ pub(crate) fn lock_all_memory() -> Result<(), crate::MemoryLockError> {
     Ok(())
 }
 
-/// Disable core dumps, block ptrace, restrict YAMA ptrace scope (Linux).
+/// Disable core dumps, clear dumpability and remove any Yama exception.
 /// Call once early in `main`, BEFORE loading key material.
 ///
-/// Process-global: after success, same-UID `/proc/<pid>` inspection and
-/// debugger attach stop working for the process lifetime. Use only in
-/// dedicated service processes.
+/// Changes to effective or filesystem credentials may reset dumpability.
+/// Apply these controls after changing credentials.
 ///
 /// Calls: `setrlimit(RLIMIT_CORE, 0)`, `prctl(PR_SET_DUMPABLE, 0)`,
 /// `prctl(PR_SET_PTRACER, 0)` (Yama).
@@ -324,7 +289,8 @@ pub(crate) fn harden_process() -> Result<crate::ProcessHardening, crate::Process
     // inspection through `/proc/<pid>` and debugger-style attachment. This is
     // a required guarantee; a host sandbox that denies it must stop the
     // service before secrets are loaded, not silently keep ptrace open.
-    let dumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    let zero: libc::c_long = 0;
+    let dumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, zero, zero, zero, zero) };
     if dumpable != 0 {
         return Err(crate::ProcessHardeningError::new(
             crate::ProcessProtection::Dumpability,
@@ -332,21 +298,17 @@ pub(crate) fn harden_process() -> Result<crate::ProcessHardening, crate::Process
         ));
     }
 
-    // YAMA ptrace scope: set allowed ptracer to 0 (no process may attach).
-    // This is a no-op on kernels without Yama, and harmless if the sysctl
-    // `kernel.yama.ptrace_scope` is already >= 2.
-    const PR_SET_PTRACER: libc::c_int = 0x5961_6d61; // "Yama" in ASCII
-    #[allow(unsafe_code)]
-    let yama = unsafe { libc::prctl(PR_SET_PTRACER, 0, 0, 0, 0) };
+    // Clear any ptracer exception. The kernel's Yama policy is independent.
+    let yama = unsafe { libc::prctl(libc::PR_SET_PTRACER, zero, zero, zero, zero) };
 
     let outcome = crate::ProcessHardening {
-        ptrace_scope_restricted: yama == 0,
+        ptracer_exception_cleared: yama == 0,
     };
     #[cfg(any(test, feature = "tracing"))]
     tracing::info!(
         core_limit_ok = true,
         dumpable_ok = true,
-        yama_ok = outcome.ptrace_scope_restricted,
+        ptracer_exception_cleared = outcome.ptracer_exception_cleared,
         "process hardening applied"
     );
     Ok(outcome)
@@ -437,17 +399,13 @@ impl Arena {
     pub(crate) fn release(&self, page: usize, pages: usize, _ptr: std::ptr::NonNull<u8>) {
         let ptr = self.page_ptr(page, pages);
         let len = pages * page_size();
-        let _failed = unsafe {
-            let unlocked = libc::munlock(ptr.cast(), len);
-            let dropped = libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
+        // The arena mutex is held. Do not invoke subscribers on this path.
+        unsafe {
+            let _ = libc::munlock(ptr.cast(), len);
+            let _ = libc::madvise(ptr.cast(), len, libc::MADV_DONTNEED);
             if libc::mprotect(ptr.cast(), len, libc::PROT_NONE) != 0 {
                 std::process::abort();
             }
-            unlocked != 0 || dropped != 0
-        };
-        #[cfg(any(test, feature = "tracing"))]
-        if _failed {
-            safe_debug(|| tracing::debug!("releasing a transient pool page did not fully complete"));
         }
     }
 }

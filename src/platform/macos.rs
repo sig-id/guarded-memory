@@ -61,10 +61,9 @@ pub(super) fn unmap(base: *mut u8, len: usize) -> std::io::Result<()> {
 /// is reported once: a developer who loses crash dumps can find out why.
 /// [`crate::harden_process`] applies the same limit explicitly, before any
 /// guarded value exists, for consumers that want it as a startup decision.
-#[allow(unsafe_code)]
-fn enforce_core_dump_exclusion() {
-    static ENFORCED: OnceLock<()> = OnceLock::new();
+static ENFORCED: OnceLock<()> = OnceLock::new();
 
+fn enforce_core_dump_exclusion() {
     ENFORCED.get_or_init(|| {
         if let Err(error) = set_core_limit_to_zero() {
             // A required invariant of every guarded page: fail closed, with the
@@ -75,15 +74,21 @@ fn enforce_core_dump_exclusion() {
             );
             std::process::abort();
         }
-        // Nonessential diagnostic, isolated like the other allocation events:
-        // a panicking subscriber must not unwind out of the caller's allocation.
-        #[cfg(any(test, feature = "tracing"))]
-safe_debug(|| {
+    });
+}
+
+/// Run subscribers only after both core-limit and key initialization have
+/// released their locks. The subscriber may allocate another guarded value.
+#[cfg(any(test, feature = "tracing"))]
+pub(crate) fn report_core_dump_exclusion() {
+    static REPORTED: OnceLock<()> = OnceLock::new();
+    if ENFORCED.get().is_some() && REPORTED.set(()).is_ok() {
+        safe_debug(|| {
             tracing::info!(
                 "guarded-memory: the first guarded allocation set RLIMIT_CORE=0 for the whole process; core dumps stay disabled for the life of the process"
             );
         });
-    });
+    }
 }
 
 /// Set the soft and hard `RLIMIT_CORE` to 0: no core dump can be produced.
@@ -109,7 +114,7 @@ fn set_core_limit_to_zero() -> io::Result<()> {
 ///
 /// macOS has no `memfd_secret(2)`; the region is always an anonymous `mmap`.
 #[allow(unsafe_code)]
-pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMode) -> Option<GuardedRegion> {
+pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> Option<GuardedRegion> {
     /// Unmapping also drops the page lock, so no `munlock` is needed first.
     fn cleanup_failed_region(base: *mut u8, total_len: usize) {
         let _ = unmap(base, total_len);
@@ -151,10 +156,7 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
     let ret = unsafe { libc::mlock(key_page.cast(), payload_span_len) };
     if ret != 0 {
         cleanup_failed_region(base, total);
-        if mode == crate::AllocationMode::Fallible {
-            return None;
-        }
-        std::process::abort();
+        return None;
     }
 
     // Prevent key material from being inherited by forked children. The child
@@ -219,7 +221,7 @@ pub(crate) fn harden_process() -> Result<crate::ProcessHardening, crate::Process
     #[cfg(any(test, feature = "tracing"))]
     tracing::info!(core_limit_ok = true, deny_attach_ok = true, "process hardening applied");
     Ok(crate::ProcessHardening {
-        ptrace_scope_restricted: false,
+        ptracer_exception_cleared: false,
     })
 }
 
@@ -380,6 +382,10 @@ mod tests {
         fn record_follows_from(&self, _id: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::INFO {
+                return;
+            }
+            let _nested = crate::GuardedBytes::try_zeroed(1).unwrap();
             struct Message(Option<String>);
             impl tracing::field::Visit for Message {
                 fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -422,10 +428,15 @@ mod tests {
             return;
         }
 
+        // Bound a regression that deadlocks on a recursive first allocation.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::alarm(10)
+        };
         let recorder = Recorder::default();
         tracing::subscriber::with_default(recorder.clone(), || {
-            enforce_core_dump_exclusion();
-            enforce_core_dump_exclusion();
+            drop(crate::GuardedBytes::zeroed(1));
+            drop(crate::GuardedBytes::zeroed(1));
         });
         let messages = recorder.messages();
         assert_eq!(messages.len(), 1, "one notice per process: {messages:?}");
@@ -443,6 +454,7 @@ mod tests {
         let mut info: [libc::c_int; VM_REGION_BASIC_INFO_COUNT_64] = [0; VM_REGION_BASIC_INFO_COUNT_64];
         let mut count = VM_REGION_BASIC_INFO_COUNT_64 as u32;
         let mut object_name: libc::mach_port_t = 0;
+        #[allow(deprecated, reason = "use the existing libc binding for this test-only Mach query")]
         #[allow(unsafe_code)]
         let kr = unsafe {
             mach_vm_region(

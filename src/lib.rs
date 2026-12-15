@@ -228,14 +228,25 @@ enum Storage {
 impl Storage {
     /// Storage for a secret of `len` bytes, canaries included.
     fn allocate(len: usize, placement: Placement) -> Option<Self> {
-        let dedicated = |mode, kind| GuardedRegion::allocate(canary::framed_len(len)?, mode, kind).map(Self::Dedicated);
+        let framed = canary::framed_len(len)?;
+        platform::guarded_region_layout(framed, platform::page_size())?;
+        let dedicated = |mode, kind| {
+            pool::with_reclaim(|| GuardedRegion::allocate(framed, mode, kind))
+                .map(Self::Dedicated)
+                .or_else(|| {
+                    budget::failed(kind);
+                    None
+                })
+        };
         match placement {
             Placement::Transient => {
-                let pooled = if len <= pool::MAX_SLAB_LEN {
-                    pool::allocate(len).map(Self::Pooled)
-                } else {
-                    pool::allocate_page_slot(len).map(Self::PageSlot)
-                };
+                let pooled = pool::with_reclaim(|| {
+                    if len <= pool::MAX_SLAB_LEN {
+                        pool::allocate(len).map(Self::Pooled)
+                    } else {
+                        pool::allocate_page_slot(len).map(Self::PageSlot)
+                    }
+                });
                 pooled.or_else(|| {
                     budget::failed(budget::ChargeKind::Pool);
                     #[cfg(any(test, feature = "metrics"))]
@@ -376,6 +387,7 @@ pub struct ProcessHardeningError {
     pub source: std::io::Error,
 }
 
+#[cfg(any(test, unix, miri))]
 impl ProcessHardeningError {
     fn new(protection: ProcessProtection, source: std::io::Error) -> Self {
         Self { protection, source }
@@ -404,11 +416,10 @@ impl std::error::Error for ProcessHardeningError {
 /// Optional platform controls that were applied alongside the required ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessHardening {
-    /// Whether the platform's optional ptrace-scope restriction was applied
-    /// (Linux Yama `PR_SET_PTRACER`). Kernels without Yama report no such
-    /// option; absence is expected and is **not** an error – the required
-    /// dumpability guarantee is reported through the `Result` itself.
-    pub ptrace_scope_restricted: bool,
+    /// True if Linux accepted the request to clear any Yama ptracer exception.
+    /// This does not indicate which system-wide ptrace policy is in effect.
+    /// Other platforms report false.
+    pub ptracer_exception_cleared: bool,
 }
 
 /// Apply process-global hardening available on the current platform.
@@ -426,7 +437,10 @@ pub struct ProcessHardening {
 /// silently discarded.
 ///
 /// Linux excludes each guarded region from dumps itself and lowers
-/// `RLIMIT_CORE` only here, clears dumpability, and restricts YAMA ptrace.
+/// `RLIMIT_CORE` only here, clears dumpability, and requests removal of any
+/// Yama ptracer exception. Changes to effective or filesystem user/group IDs
+/// can reset dumpability. Apply hardening after credential changes and before
+/// handling secrets.
 /// macOS has no per-region exclusion, so its first guarded allocation has
 /// already set `RLIMIT_CORE = 0` process-wide (irreversibly, with one info
 /// event); calling this first makes that an explicit startup decision, and it
@@ -1688,8 +1702,8 @@ mod tests {
         );
         assert_eq!(SecretString::locked_bytes_for_len(usize::MAX - 1), None);
         // The largest frame is the biggest whole-page span that still leaves
-        // room for both guard pages; one byte more overflows.
-        let room = usize::MAX - 2 * page;
+        // room for both guard pages within the Rust allocation size limit.
+        let room = isize::MAX as usize - 2 * page;
         let largest_span = room - room % page;
         assert_eq!(
             SecretString::locked_bytes_for_len(largest_span - 2 * CANARY_LEN),
@@ -1861,6 +1875,7 @@ mod tests {
     /// Isolate one scenario in a fresh process: each mode changes a resource
     /// limit or the sandbox policy, or ends in the fatal path, so none may run
     /// in the parent test runner. The child reports its verdict on stderr.
+    #[cfg(target_os = "linux")]
     const HARDEN_MODE: &str = "GUARDED_MEMORY_HARDEN_CHILD";
 
     #[cfg(target_os = "linux")]
@@ -1972,6 +1987,7 @@ mod tests {
                 assert!(matches!(fallback.region, Storage::Dedicated(_)));
                 drop(span); // retained by the arena and still charged
                 let _request = GuardedBytes::try_zeroed(32).unwrap();
+                let _reclaimed = GuardedBytes::try_zeroed(32).expect("reclaim the idle span");
                 assert!(GuardedBytes::try_zeroed(32).is_none());
                 drop(fallback);
                 assert!(GuardedBytes::try_zeroed(32).is_some());
@@ -1979,13 +1995,13 @@ mod tests {
 
                 // The metrics recorder exports these by placement; each
                 // value is the scenario above: canary + three cached keys + the
-                // request, one slab page and the retained span, the refused one.
+                // two requests, one slab page and the refused request.
                 record_locked_memory_metrics();
                 let rendered = handle.render();
                 for line in [
                     format!("guarded_memory_locked_limit_bytes {}", 8 * page),
-                    format!("guarded_memory_locked_bytes{{placement=\"dedicated\"}} {}", 5 * page),
-                    format!("guarded_memory_locked_bytes{{placement=\"pool\"}} {}", 2 * page),
+                    format!("guarded_memory_locked_bytes{{placement=\"dedicated\"}} {}", 6 * page),
+                    format!("guarded_memory_locked_bytes{{placement=\"pool\"}} {page}"),
                     "guarded_memory_locked_bytes{placement=\"fallback\"} 0".to_owned(),
                     "guarded_memory_allocation_failures_total{placement=\"dedicated\"} 1".to_owned(),
                     "guarded_memory_allocation_failures_total{placement=\"pool\"} 1".to_owned(),
@@ -2022,7 +2038,10 @@ mod tests {
                 eprintln!("HARDEN-CHILD: arena reservation not charged ({grown} kB locked)");
                 std::process::exit(0);
             }
-            "check_success" => {
+            "check_success" | "deny_ptracer" => {
+                if mode == "deny_ptracer" {
+                    refuse_with_eperm(libc::SYS_prctl, Some(libc::PR_SET_PTRACER));
+                }
                 let recorder = EventRecorder::default();
                 let outcome =
                     tracing::subscriber::with_default(recorder.clone(), harden_process).unwrap_or_else(|error| {
@@ -2050,12 +2069,10 @@ mod tests {
                     );
                     std::process::exit(1);
                 }
-                // Yama is the optional control: a kernel without it reports no
-                // such option; a kernel with it has the ptracer cleared.
-                let yama = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").is_ok();
-                if outcome.ptrace_scope_restricted != yama {
-                    eprintln!("HARDEN-CHILD: ptrace scope {outcome:?} on a kernel with Yama = {yama}");
-                    std::process::exit(1);
+                // The optional request can be denied independently of sysctl visibility.
+                let yama = outcome.ptracer_exception_cleared;
+                if mode == "deny_ptracer" {
+                    assert!(!yama);
                 }
                 // The one diagnostic reports the outcome it returned.
                 let events = recorder.0.lock().unwrap();
@@ -2076,7 +2093,7 @@ mod tests {
         }
     }
 
-    /// `(level, message, yama_ok)` of one event.
+    /// `(level, message, ptracer_exception_cleared)` of one event.
     #[cfg(target_os = "linux")]
     type Event = (tracing::Level, String, Option<bool>);
 
@@ -2102,7 +2119,7 @@ mod tests {
         fn event(&self, event: &tracing::Event<'_>) {
             struct Fields {
                 message: Option<String>,
-                yama_ok: Option<bool>,
+                ptracer_exception_cleared: Option<bool>,
             }
             impl tracing::field::Visit for Fields {
                 fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
@@ -2112,20 +2129,20 @@ mod tests {
                 }
 
                 fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-                    if field.name() == "yama_ok" {
-                        self.yama_ok = Some(value);
+                    if field.name() == "ptracer_exception_cleared" {
+                        self.ptracer_exception_cleared = Some(value);
                     }
                 }
             }
             let mut fields = Fields {
                 message: None,
-                yama_ok: None,
+                ptracer_exception_cleared: None,
             };
             event.record(&mut fields);
             self.0.lock().unwrap().push((
                 *event.metadata().level(),
                 fields.message.unwrap_or_default(),
-                fields.yama_ok,
+                fields.ptracer_exception_cleared,
             ));
         }
 
@@ -2195,9 +2212,11 @@ mod tests {
     #[cfg_attr(miri, ignore = "native syscalls and subprocesses are outside the Miri model")]
     #[test]
     fn successful_hardening_clears_dumpability_in_isolated_child() {
-        let output = run_child("tests::harden_process_child_entry", HARDEN_MODE, "check_success");
-        let stderr = child_report(&output);
-        assert!(stderr.contains("success path verified"), "{stderr}");
+        for mode in ["check_success", "deny_ptracer"] {
+            let output = run_child("tests::harden_process_child_entry", HARDEN_MODE, mode);
+            let stderr = child_report(&output);
+            assert!(stderr.contains("success path verified"), "{stderr}");
+        }
     }
 
     /// The process-wide no-swap policy must actually lock pages, not merely
@@ -2353,6 +2372,17 @@ mod tests {
     #[cfg_attr(miri, ignore = "native syscalls and subprocesses are outside the Miri model")]
     #[test]
     fn panicking_subscriber_cannot_skip_drop_wipe_and_unmap() {
+        // Another test could reuse the unmapped address before the check.
+        const CHILD: &str = "GUARDED_MEMORY_VERIFY_UNMAP";
+        if std::env::var_os(CHILD).is_none() {
+            let output = run_child(
+                "tests::panicking_subscriber_cannot_skip_drop_wipe_and_unmap",
+                CHILD,
+                "1",
+            );
+            assert!(child_report(&output).contains("unmap verified"));
+            return;
+        }
         let guarded = GuardedBytes::from_vec(vec![0xa5u8; 32]);
         let address = guarded.read().as_ptr() as usize;
         drop(guarded.read());
@@ -2364,20 +2394,14 @@ mod tests {
             "a panicking subscriber must not unwind secure destruction"
         );
 
-        // Inspection step *after* the failure window: mprotect on an unmapped
-        // range fails with ENOMEM, proving the mapping is gone (the vulnerable
-        // behavior kept the mapping and returned success).
-        #[allow(unsafe_code)]
-        unsafe {
-            let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-            let page = address & !(page_size - 1);
-            let ret = libc::mprotect(page as *mut libc::c_void, page_size, libc::PROT_READ);
-            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            assert!(
-                ret == -1 && errno == libc::ENOMEM,
-                "guarded mapping must be unmapped after drop (ret={ret}, errno={errno})"
-            );
-        }
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(
+            !maps
+                .lines()
+                .filter_map(parse_smaps_range)
+                .any(|(start, end)| (start..end).contains(&address))
+        );
+        eprintln!("unmap verified");
     }
 
     /// A panic inside a user closure must not leave the page readable or the
@@ -2645,6 +2669,49 @@ mod tests {
             std::process::exit(1);
         };
         match mode.as_str() {
+            "cold_start" => {
+                set_memlock_limit(2);
+                // A failed first charge must leave initialization retryable.
+                let (foreign, len) = lock_foreign_pages(2);
+                assert!(crate::fuzzing::with_mmap_fallback(|| GuardedBytes::try_zeroed(32)).is_none());
+                // SAFETY: unmapping the still-owned foreign pages also drops their locks.
+                #[allow(unsafe_code)]
+                unsafe {
+                    assert_eq!(libc::munmap(foreign.cast(), len), 0);
+                }
+                let barrier = std::sync::Barrier::new(16);
+                std::thread::scope(|scope| {
+                    let threads: Vec<_> = (0..16)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                barrier.wait();
+                                crate::fuzzing::with_mmap_fallback(|| GuardedBytes::try_zeroed_transient(32))
+                            })
+                        })
+                        .collect();
+                    let values: Vec<_> = threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
+                    assert!(values.iter().all(|v| matches!(v.region, Storage::Pooled(_))));
+                });
+                eprintln!("cold start verified");
+            }
+            "reclaim" => {
+                set_memlock_limit(2);
+                crate::fuzzing::with_mmap_fallback(|| {
+                    let mut first = GuardedBytes::try_zeroed_transient(32).unwrap();
+                    first.with_bytes_mut(|bytes| bytes.fill(42));
+                    assert!(GuardedBytes::try_zeroed(32).is_none());
+                    assert_eq!(&*first.read(), &[42; 32]);
+                    drop(first);
+                    let second = GuardedBytes::try_zeroed_transient(64).unwrap();
+                    assert!(matches!(second.region, Storage::Pooled(_)));
+                    assert_eq!(&*second.read(), &[0; 64]);
+                    drop(second);
+                    drop(GuardedBytes::try_zeroed(32).expect("reclaim a slab for dedicated use"));
+                    drop(GuardedBytes::try_zeroed_transient(32).unwrap());
+                    drop(GuardedBytes::zeroed(32));
+                });
+                eprintln!("reclaim verified");
+            }
             // Another component has locked memory directly (a C library, or the
             // daemon's own `mlockall`): memguard's budget cannot see it, so the
             // kernel can refuse a charge the budget admitted.
@@ -2815,6 +2882,20 @@ mod tests {
                 std::process::exit(1);
             }
         }
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn concurrent_first_use_only_needs_one_canary_page() {
+        let output = run_child("tests::lock_admission_child_entry", ADMISSION_MODE, "cold_start");
+        assert!(child_report(&output).contains("cold start verified"));
+    }
+
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn idle_slab_pages_yield_to_other_classes_and_dedicated_requests() {
+        let output = run_child("tests::lock_admission_child_entry", ADMISSION_MODE, "reclaim");
+        assert!(child_report(&output).contains("reclaim verified"));
     }
 
     #[cfg(all(target_os = "linux", not(miri)))]

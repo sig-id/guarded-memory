@@ -57,7 +57,10 @@ For frequent reads, `into_resident()` keeps a dedicated mapping read-only
 between uses. Small transient values (up to 2032 bytes) share locked pages
 that remain readable and writable. Guard pages surround the arena. Larger
 transient values have their own guard pages and scoped access. Budget for
-dedicated fallback when the arena fills.
+dedicated fallback when the arena fills. The pool caches up to four empty
+pages per size class and four idle payload pages across larger slots. A
+failed allocation releases idle pool pages and retries once, including for
+dedicated requests.
 
 Import `ConstantTimeEq` for `ct_eq` on keys and buffers. Feed the resulting
 `Choice` directly to `out.ct_select(&a, &b, choice)`. Zero selects `a` and
@@ -79,7 +82,12 @@ provisioning secrets or use immediate trusted exec without child callbacks.
 | Locked mappings | `memfd_secret` where available, otherwise locked anonymous pages | `mmap` and `mlock` | `VirtualAlloc` and `VirtualLock` |
 | Dump exclusion | Per region | First allocation permanently disables core dumps process-wide | No dump exclusion |
 | Fork exclusion | `MADV_DONTFORK` | `VM_INHERIT_NONE` | Inapplicable |
-| Process hardening via `harden_process()` | Core limit and dumpability, best-effort Yama | Core limit and deny attach | Best-effort DEP |
+| Process hardening via `harden_process()` | Core limit and dumpability, best-effort removal of Yama ptracer exceptions | Core limit and deny attach | Best-effort DEP |
+
+On Linux, apply process hardening after changing credentials. Changes to
+effective or filesystem IDs may reset dumpability. The returned
+`ptracer_exception_cleared` field reports whether the kernel accepted the
+request to clear a Yama exception. System policy determines the tracing restrictions.
 
 Other native targets fail to compile. Protection failures and corrupted
 canaries can abort the process. Destructors cannot run after an abort.

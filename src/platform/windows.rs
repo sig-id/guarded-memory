@@ -116,7 +116,15 @@ pub(super) fn unmap(base: *mut u8, len: usize) -> std::io::Result<()> {
 /// Allocate a guarded region. The middle span holds secret material; the outer
 /// two pages remain inaccessible guard pages.
 #[allow(unsafe_code)]
-pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMode) -> Option<GuardedRegion> {
+pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> Option<GuardedRegion> {
+    allocate_with_lock(payload_len, |page, len| {
+        // SAFETY: allocate_with_lock has committed the entire writable span.
+        unsafe { virtual_lock(page.cast(), len) != 0 }
+    })
+}
+
+#[allow(unsafe_code)]
+fn allocate_with_lock(payload_len: usize, lock: impl FnOnce(*mut u8, usize) -> bool) -> Option<GuardedRegion> {
     let ps = page_size();
     let (payload_span_len, total) = super::guarded_region_layout(payload_len, ps)?;
 
@@ -135,19 +143,27 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, mode: crate::AllocationMo
         return None;
     }
 
-    let locked = unsafe { virtual_lock(key_page.cast(), payload_span_len) };
-    if locked == 0 {
+    if !lock(key_page, payload_span_len) {
         let _ = unmap(base, total);
-        if mode == crate::AllocationMode::Fallible {
-            return None;
-        }
-        std::process::abort();
+        return None;
     }
 
     Some(GuardedRegion::anonymous(PageSpan {
         key_page,
         payload_span_len,
     }))
+}
+
+#[test]
+fn lock_refusal_returns_no_mapping() {
+    let mut called = false;
+    let region = allocate_with_lock(32, |_, len| {
+        called = true;
+        assert_eq!(len, page_size());
+        false
+    });
+    assert!(called && region.is_none());
+    assert!(alloc_guarded_region(32, crate::AllocationMode::Fallible).is_some());
 }
 
 /// Apply Windows process-global hardening available without weakening startup.
@@ -175,7 +191,7 @@ pub(crate) fn harden_process() -> Result<crate::ProcessHardening, crate::Process
     #[cfg(any(test, feature = "tracing"))]
     tracing::info!(dep_policy_ok = dep != 0, "process hardening applied");
     Ok(crate::ProcessHardening {
-        ptrace_scope_restricted: false,
+        ptracer_exception_cleared: false,
     })
 }
 

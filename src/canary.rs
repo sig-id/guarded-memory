@@ -12,7 +12,7 @@
 //! | canary | secret (len) | zero padding (capacity - len) | canary |
 //! ```
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use subtle::ConstantTimeEq;
 
@@ -42,17 +42,35 @@ static KEY: OnceLock<Key> = OnceLock::new();
 /// key; a required caller aborts inside the allocation instead. Once the key
 /// exists this is one atomic load.
 pub(crate) fn ensure_key(mode: AllocationMode) -> Option<()> {
+    static INIT: Mutex<()> = Mutex::new(());
     if KEY.get().is_some() {
         return Some(());
     }
-    let region = budget::Region::allocate(KEY_LEN, mode, budget::ChargeKind::Dedicated)?;
+    // Serialize the initial charge as well as publication. A failed attempt
+    // leaves KEY empty so a later caller can retry after limits change.
+    let init = crate::lock_or_abort(&INIT);
+    if KEY.get().is_some() {
+        return Some(());
+    }
+    let result = initialize_key(mode);
+    drop(init);
+    #[cfg(all(target_os = "macos", not(miri), any(test, feature = "tracing")))]
+    platform::report_core_dump_exclusion();
+    result
+}
+
+fn initialize_key(mode: AllocationMode) -> Option<()> {
+    // The key precedes all pooled allocations, so there is nothing to reclaim.
+    let region = budget::Region::allocate(KEY_LEN, mode, budget::ChargeKind::Dedicated).or_else(|| {
+        budget::failed(budget::ChargeKind::Dedicated);
+        None
+    })?;
     // SAFETY: a new region is writable and holds at least `KEY_LEN` bytes.
     #[allow(unsafe_code)]
     let key = unsafe { std::slice::from_raw_parts_mut(region.payload_ptr(), KEY_LEN) };
     getrandom::fill(key).unwrap_or_else(|_| std::process::abort());
     platform::unprotect_page_read(&region);
-    // A thread that lost the race drops its region; both keys were unused.
-    let _ = KEY.set(Key(region));
+    KEY.set(Key(region)).unwrap_or_else(|_| std::process::abort());
     Some(())
 }
 
