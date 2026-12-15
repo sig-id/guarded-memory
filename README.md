@@ -105,6 +105,19 @@ text to a serializer. Only enable them at trusted boundaries.
 
 ## Development
 
+With Nix flakes, enter `nix develop` for Rust 1.100, rustfmt, Clippy and
+cargo-nextest. If you use direnv, review `.envrc` and run `direnv allow`
+once to load that shell automatically.
+
+For Miri, use the separate pinned nightly shell with matching Rust sources.
+
+```sh
+nix develop .#miri -c cargo miri test --locked --lib miri_model_tracks_protection_across_guard_lifecycle
+```
+
+Remove the test name to run all library tests under Miri. Miri uses a heap
+model for page protection. Run the native tests too to exercise OS calls.
+
 Run the following commands from the repository root with the committed lockfile.
 
 ```sh

@@ -4,3 +4,4 @@
 /fuzz/coverage/
 /core
 /core.*
+/.direnv/
