@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "libc::fork", allow-invalid = true, reason = "forked children may inherit incomplete mappings" },
+    { path = "libc::syscall", allow-invalid = true, reason = "raw syscalls require a reviewed platform-specific exception" },
+]
