@@ -1,0 +1,36 @@
+[package]
+name = "guarded-memory-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+guarded-memory = { path = "..", features = ["fuzzing"] }
+libfuzzer-sys = "0.4.13"
+serde_json = "1.0.154"
+
+[[bin]]
+name = "memguard_guarded_read"
+path = "fuzz_targets/memguard_guarded_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "memguard_lifecycle"
+path = "fuzz_targets/memguard_lifecycle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "memguard_secret_string"
+path = "fuzz_targets/memguard_secret_string.rs"
+test = false
+doc = false
+bench = false

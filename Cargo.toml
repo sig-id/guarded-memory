@@ -1,0 +1,53 @@
+[package]
+name = "guarded-memory"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Locked memory with guard pages, scoped access and zeroization for keys, bytes, strings and fixed-layout records"
+repository = "https://github.com/sig-id/guarded-memory"
+documentation = "https://docs.rs/guarded-memory"
+readme = "README.md"
+keywords = ["mlock", "zeroize", "memfd_secret", "secrets", "memory"]
+categories = ["memory-management", "cryptography"]
+include = ["src/**", "tests/**", "examples/**", "benches/**", "README.md", "LICENSE-*", "CHANGELOG.md", "clippy.toml", "Cargo.toml"]
+
+[features]
+default = ["metrics", "serde", "tracing"]
+metrics = ["dep:metrics"]
+serde = ["dep:serde"]
+tracing = ["dep:tracing"]
+fuzzing = []
+
+[dependencies]
+getrandom = "0.4.3"
+libc = "0.2.191"
+metrics = { version = "0.24.6", optional = true }
+serde = { version = "1.0.228", optional = true, features = ["derive"] }
+subtle = "2.6.1"
+tracing = { version = "0.1.44", optional = true }
+zerocopy = "0.8.66"
+zeroize = "1.9.1"
+
+[dev-dependencies]
+criterion = "0.8.2"
+metrics = "0.24.6"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+proptest = "1.12"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+siphasher = "1.0.4"
+tracing = "0.1.44"
+zerocopy = { version = "0.8.66", features = ["derive"] }
+
+[[bench]]
+name = "guarded"
+harness = false
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+disallowed_methods = "deny"
