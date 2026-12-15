@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::GuardedBytes;
+use crate::{AllocationError, GuardedBytes};
 
 /// A fixed-size record stored entirely inside a dedicated guarded allocation.
 ///
@@ -42,9 +42,14 @@ impl<T: FromBytes + IntoBytes + Immutable + KnownLayout + Unaligned> Guarded<T> 
 
     /// Allocate a zeroed record, returning `None` if locked storage is unavailable.
     pub fn try_zeroed() -> Option<Self> {
+        Self::allocate().ok()
+    }
+
+    /// Allocate a zeroed record, preserving the cause of allocation failure.
+    pub fn allocate() -> Result<Self, AllocationError> {
         const { Self::check_layout() };
-        Some(Self {
-            bytes: GuardedBytes::try_zeroed(size_of::<T>())?,
+        Ok(Self {
+            bytes: GuardedBytes::allocate(size_of::<T>())?,
             record: PhantomData,
         })
     }

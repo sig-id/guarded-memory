@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 
 use subtle::ConstantTimeEq;
 
-use crate::AllocationMode;
+use crate::{AllocationError, AllocationMode};
 use crate::{budget, platform};
 
 /// Size of one canary.
@@ -38,19 +38,18 @@ static KEY: OnceLock<Key> = OnceLock::new();
 
 /// Make sure the canary key exists before a guarded value is allocated.
 ///
-/// Returns `None` when a fallible caller cannot get locked memory for the
-/// key; a required caller aborts inside the allocation instead. Once the key
-/// exists this is one atomic load.
-pub(crate) fn ensure_key(mode: AllocationMode) -> Option<()> {
+/// Report allocation errors even on first use. Once the key exists this
+/// is one atomic load.
+pub(crate) fn ensure_key(mode: AllocationMode) -> Result<(), AllocationError> {
     static INIT: Mutex<()> = Mutex::new(());
     if KEY.get().is_some() {
-        return Some(());
+        return Ok(());
     }
     // Serialize the initial charge as well as publication. A failed attempt
     // leaves KEY empty so a later caller can retry after limits change.
     let init = crate::lock_or_abort(&INIT);
     if KEY.get().is_some() {
-        return Some(());
+        return Ok(());
     }
     let result = initialize_key(mode);
     drop(init);
@@ -59,11 +58,10 @@ pub(crate) fn ensure_key(mode: AllocationMode) -> Option<()> {
     result
 }
 
-fn initialize_key(mode: AllocationMode) -> Option<()> {
+fn initialize_key(mode: AllocationMode) -> Result<(), AllocationError> {
     // The key precedes all pooled allocations, so there is nothing to reclaim.
-    let region = budget::Region::allocate(KEY_LEN, mode, budget::ChargeKind::Dedicated).or_else(|| {
+    let region = budget::Region::allocate(KEY_LEN, mode, budget::ChargeKind::Dedicated).inspect_err(|_| {
         budget::failed(budget::ChargeKind::Dedicated);
-        None
     })?;
     // SAFETY: a new region is writable and holds at least `KEY_LEN` bytes.
     #[allow(unsafe_code)]
@@ -71,7 +69,7 @@ fn initialize_key(mode: AllocationMode) -> Option<()> {
     getrandom::fill(key).unwrap_or_else(|_| std::process::abort());
     platform::unprotect_page_read(&region);
     KEY.set(Key(region)).unwrap_or_else(|_| std::process::abort());
-    Some(())
+    Ok(())
 }
 
 /// Expected canary bytes for `position`.
@@ -86,7 +84,7 @@ pub(crate) fn at(position: usize) -> Canary {
 
 fn key_words() -> (u64, u64) {
     let Key(region) = KEY.get().unwrap_or_else(|| {
-        ensure_key(AllocationMode::Required).unwrap_or_else(|| std::process::abort());
+        ensure_key(AllocationMode::Required).unwrap_or_else(|_| std::process::abort());
         KEY.get().unwrap_or_else(|| std::process::abort())
     });
     // SAFETY: the key region stays readable for the life of the process and

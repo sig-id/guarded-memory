@@ -7,19 +7,21 @@ between uses. Moving a Rust handle leaves the underlying memory in place.
 ## Quick start
 
 The library requires Rust 1.85 or later and the standard library. To run the
-examples from a checkout before publication, see [Development](#development).
+examples from a checkout, see [Development](#development). This example
+uses the current main branch for the unreleased allocation API.
 
 ```toml
 [dependencies]
-guarded-memory = "1.0"
+guarded-memory = { git = "https://github.com/sig-id/guarded-memory.git", branch = "main" }
 getrandom = "0.4"
 ```
 
 ```rust
 use guarded_memory::{ConstantTimeEq, GuardedKey};
 
-fn main() -> Result<(), getrandom::Error> {
-    let mut key = GuardedKey::<32>::zeroed();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut key = GuardedKey::<32>::allocate()
+        .map_err(|error| format!("cannot allocate key: {error}"))?;
     key.with_key_bytes_mut(|bytes| getrandom::fill(bytes))?;
     // Compare a supplied key without taking a plaintext copy.
     let matches = |candidate: &GuardedKey<32>| bool::from(key.ct_eq(candidate));
@@ -28,37 +30,55 @@ fn main() -> Result<(), getrandom::Error> {
 }
 ```
 
-The `zeroed` constructors abort on allocation failure. Use `try_zeroed`
-and handle `None` for recoverable
-resource exhaustion. Check the host's locked-memory limit (`ulimit -l` on
-Linux) before sizing workloads. Each dedicated allocation locks at least
-one page, plus one shared page for the canary key per process.
+Use `GuardedKey::<32>` when the call has no type context. A type annotation
+also selects the 32-byte default, as in `let key: GuardedKey = GuardedKey::allocate()?;`.
+
+`AllocationError` distinguishes an invalid layout, a locked-memory budget
+refusal and an OS error. On Linux, check `ulimit -l` if a small allocation
+fails. Each dedicated allocation locks at least one page, plus one shared
+page for the canary key per process. Growing a reader briefly needs both
+the old and new allocations.
 
 ## Choose storage
 
-| Need | Start with | Access |
-| --- | --- | --- |
-| Fixed-size key | `GuardedKey::<32>::try_zeroed()` | `with_key_bytes_mut`, `with_key_bytes` |
-| Binary secret | `GuardedBytes::try_zeroed(len)` | `with_bytes_mut`, `with_bytes` |
-| Owned plaintext to transfer and wipe | `GuardedBytes::try_from_vec`, `SecretString::try_from_owned` | `with_bytes`, `with_secret` |
-| Bounded input | `GuardedBytes::read_from_limited` | Use only the returned prefix length |
-| Composite record | `Guarded::<SessionKeys>::try_zeroed()` | `with_mut`, `with` |
-| Short-lived credential | `SecretString::try_from_borrowed_transient` | `with_secret` |
+| Need | Start with | On allocation failure | Access |
+| --- | --- | --- | --- |
+| Fixed-size key | `GuardedKey::<32>::allocate()` | `Err(AllocationError)` | `with_key_bytes_mut`, `with_key_bytes` |
+| Binary secret | `GuardedBytes::allocate(len)` | `Err(AllocationError)` | `with_bytes_mut`, `with_bytes` |
+| Owned plaintext to transfer and wipe | `GuardedBytes::take_vec`, `SecretString::take_string` | `Err(AllocationError)`, source wiped | `with_bytes`, `with_secret` |
+| Bounded input | `GuardedBytes::read_from_limited` | `io::Error` wrapping `AllocationError` | Only the input bytes are visible |
+| Composite record | `Guarded::<SessionKeys>::allocate()` | `Err(AllocationError)` | `with_mut`, `with` |
+| Short-lived credential | `SecretString::copy_from_str_transient` | `Err(AllocationError)` | `with_secret` |
 
-`GuardedKey::new` and `GuardedBytes::new` wipe their mutable source.
+The `try_zeroed`, `try_from_vec` and `try_from_owned` convenience methods
+return `None` on allocation failure. The latter two also wipe the owned source.
+Required constructors (`zeroed`, `new`, `from_slice`, `from_vec`) **abort**
+on allocation failure. So do `SecretString`'s `Default`, `From`, `FromStr`
+and `Clone` implementations.
+
+`GuardedKey::new` and `GuardedBytes::new` wipe their mutable source on return.
 Borrowed constructors such as `from_slice` leave source wiping to the caller.
+Finish all reads before calling `zeroize(&mut self)`. For coordinated shutdown
+only, `emergency_zeroize(&self)` aborts if any reader is active.
+
 Prefer filling guarded storage directly. For typed records, derive
 `FromBytes`, `IntoBytes`, `KnownLayout`, `Immutable` and `Unaligned` with
 `zerocopy = { version = "0.8.66", features = ["derive"] }`. Use nonempty
 records of inline bytes with no destructor. See [session keys](examples/session_keys.rs)
 and [bounded input](examples/bounded_input.rs).
 
-For frequent reads, `into_resident()` keeps a dedicated mapping read-only
-between uses. Small transient values (up to 2032 bytes) share locked pages
-that remain readable and writable. Guard pages surround the arena. Larger
-transient values have their own guard pages and scoped access. Budget for
-dedicated fallback when the arena fills. The pool caches up to four empty
-pages per size class and four idle payload pages across larger slots. A
+`into_resident()` keeps the original storage. `is_resident()` reports the
+read policy. It cannot tell you whether a value has a dedicated mapping.
+
+| Storage | Between accesses | After `into_resident()` |
+| --- | --- | --- |
+| Dedicated mapping, including fallback | Inaccessible | Read-only |
+| Shared transient slot (up to 2032 bytes) | Read/write | Read/write |
+| Whole-page transient slot | Inaccessible | Read-only |
+
+Guard pages surround the shared arena. Larger slots have their own guard pages.
+Budget for dedicated fallback when the arena fills. The pool caches up to
+four empty pages per size class and four idle payload pages across larger slots. A
 failed allocation releases idle pool pages and retries once, including for
 dedicated requests.
 
@@ -108,8 +128,21 @@ and wiping always apply. The `fuzzing` feature is reserved for test harnesses.
 
 The metrics names start with `guarded_memory_`. Call
 `record_locked_memory_metrics()` at scrape time with a metrics recorder
-installed. The Serde adapters in `plaintext` intentionally expose secret
-text to a serializer. Only enable them at trusted boundaries.
+installed.
+
+### Serde and formatting
+
+`SecretString` implements `Deserialize` with the `serde` feature. It has no
+blanket `Serialize` implementation. In a struct deriving both traits,
+choose a field policy explicitly.
+
+- Use `#[serde(skip_serializing)]` to omit a field from output. The field
+  remains required on input unless you configure a default.
+- Use `#[serde(serialize_with = "guarded_memory::plaintext::serialize")]`
+  only for protocols that require the full plaintext.
+
+`Debug` redacts the owning types and the exposed string guard. Formatting
+`secret.expose_secret()` with `{}` or calling its `to_string()` reveals the text.
 
 ## Development
 
@@ -131,6 +164,10 @@ model for page protection. Run the native tests too to exercise OS calls.
 Run the following commands from the repository root with the committed lockfile.
 
 ```sh
+cargo nextest archive --locked --lib --tests --archive-file target/tests.tar.zst
+cargo nextest run --archive-file target/tests.tar.zst
+cargo test --locked --doc
+sh scripts/check-readme.sh
 cargo run --locked --example session_keys
 cargo run --locked --example bounded_input
 cargo check --locked --no-default-features --all-targets

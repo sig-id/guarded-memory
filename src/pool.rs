@@ -429,9 +429,9 @@ impl Class {
 /// Retry once after returning idle pages to the OS. Called only after the
 /// unsuccessful attempt has dropped all class and arena locks. Never take a
 /// class lock under the arena lock or hold two class locks simultaneously.
-pub(crate) fn with_reclaim<T>(allocate: impl Fn() -> Option<T>) -> Option<T> {
-    if let Some(value) = allocate() {
-        return Some(value);
+pub(crate) fn with_reclaim<T, E>(allocate: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    if let Ok(value) = allocate() {
+        return Ok(value);
     }
     for index in 0..CLASSES.len() {
         let mut class = lock(index);

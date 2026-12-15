@@ -116,7 +116,7 @@ pub(super) fn unmap(base: *mut u8, len: usize) -> std::io::Result<()> {
 /// Allocate a guarded region. The middle span holds secret material; the outer
 /// two pages remain inaccessible guard pages.
 #[allow(unsafe_code)]
-pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> Option<GuardedRegion> {
+pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationMode) -> std::io::Result<GuardedRegion> {
     allocate_with_lock(payload_len, |page, len| {
         // SAFETY: allocate_with_lock has committed the entire writable span.
         unsafe { virtual_lock(page.cast(), len) != 0 }
@@ -124,13 +124,14 @@ pub(crate) fn alloc_guarded_region(payload_len: usize, _mode: crate::AllocationM
 }
 
 #[allow(unsafe_code)]
-fn allocate_with_lock(payload_len: usize, lock: impl FnOnce(*mut u8, usize) -> bool) -> Option<GuardedRegion> {
+fn allocate_with_lock(payload_len: usize, lock: impl FnOnce(*mut u8, usize) -> bool) -> std::io::Result<GuardedRegion> {
     let ps = page_size();
-    let (payload_span_len, total) = super::guarded_region_layout(payload_len, ps)?;
+    let (payload_span_len, total) =
+        super::guarded_region_layout(payload_len, ps).ok_or(std::io::ErrorKind::InvalidInput)?;
 
     let base = unsafe { virtual_alloc(ptr::null_mut(), total, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) };
     if base.is_null() {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
 
     let base = base.cast::<u8>();
@@ -139,16 +140,18 @@ fn allocate_with_lock(payload_len: usize, lock: impl FnOnce(*mut u8, usize) -> b
     let mut old_protect = 0;
     let writable = unsafe { virtual_protect(key_page.cast(), payload_span_len, PAGE_READWRITE, &mut old_protect) };
     if writable == 0 {
+        let error = std::io::Error::last_os_error();
         let _ = unmap(base, total);
-        return None;
+        return Err(error);
     }
 
     if !lock(key_page, payload_span_len) {
+        let error = std::io::Error::last_os_error();
         let _ = unmap(base, total);
-        return None;
+        return Err(error);
     }
 
-    Some(GuardedRegion::anonymous(PageSpan {
+    Ok(GuardedRegion::anonymous(PageSpan {
         key_page,
         payload_span_len,
     }))
@@ -162,8 +165,8 @@ fn lock_refusal_returns_no_mapping() {
         assert_eq!(len, page_size());
         false
     });
-    assert!(called && region.is_none());
-    assert!(alloc_guarded_region(32, crate::AllocationMode::Fallible).is_some());
+    assert!(called && region.is_err());
+    assert!(alloc_guarded_region(32, crate::AllocationMode::Fallible).is_ok());
 }
 
 /// Apply Windows process-global hardening available without weakening startup.

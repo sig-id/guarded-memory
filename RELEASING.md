@@ -14,6 +14,11 @@ nix develop .#msrv -c cargo check --locked --lib --all-features
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
+cargo test --locked --doc
+cargo test --locked --doc --no-default-features
+sh scripts/check-readme.sh
+cargo run --locked --example session_keys
+cargo run --locked --example bounded_input
 for features in metrics tracing serde metrics,tracing metrics,serde tracing,serde
 do
   cargo check --locked --no-default-features --features "$features"
@@ -26,6 +31,10 @@ cargo check --manifest-path fuzz/Cargo.toml --locked --bins
 cargo package --locked --list
 cargo publish --locked --dry-run
 ```
+
+The README smoke test runs the quick start in its own crate against this
+checkout, with only the dependencies shown to consumers. Update the Git
+dependency in the README to the release version before publishing.
 
 The unit tests exercise every integration through development dependencies.
 The second archive links integration tests against the minimal library.

@@ -71,6 +71,7 @@ fn the_unlimited_reader_is_the_limited_one_at_the_largest_limit() {
             (Ok((plain, plain_len)), Ok((limited, limited_len))) => {
                 prop_assert_eq!(plain_len, limited_len);
                 prop_assert_eq!(plain.len(), limited.len());
+                prop_assert_eq!(plain.allocation_len(), limited.allocation_len());
                 let bytes = plain.read().as_bytes().to_vec();
                 limited.with_bytes(|bytes_limited| {
                     prop_assert_eq!(bytes_limited, bytes.as_slice());
@@ -79,7 +80,6 @@ fn the_unlimited_reader_is_the_limited_one_at_the_largest_limit() {
             }
             (Err(plain), Err(limited)) => prop_assert_eq!(plain.kind(), limited.kind()),
             (plain, limited) => {
-                // `GuardedBytes` has no `Debug`: the outcomes are compared by kind.
                 let plain = plain.as_ref().map(|_| "read").map_err(std::io::Error::kind);
                 let limited = limited.as_ref().map(|_| "read").map_err(std::io::Error::kind);
                 prop_assert!(false, "{plain:?} vs {limited:?}");

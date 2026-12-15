@@ -5,6 +5,37 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::{AllocationMode, platform};
 
+/// Why a fallible guarded allocation could not be satisfied.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum AllocationError {
+    /// The payload, framing or page rounding would exceed the platform size limit.
+    InvalidLayout,
+    /// The process cannot admit the requested locked pages within its budget.
+    LockBudgetExceeded,
+    /// The OS refused the mapping or page lock. The original error is preserved.
+    Os(std::io::Error),
+}
+
+impl std::fmt::Display for AllocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidLayout => f.write_str("guarded allocation exceeds the platform size limit"),
+            Self::LockBudgetExceeded => f.write_str("guarded allocation exceeds the locked-memory limit"),
+            Self::Os(error) => write!(f, "guarded memory allocation failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AllocationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Os(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ChargeKind {
     Dedicated,
@@ -130,11 +161,14 @@ impl std::ops::Deref for Region {
 }
 
 impl Region {
-    pub(crate) fn allocate(payload: usize, mode: AllocationMode, placement: ChargeKind) -> Option<Self> {
-        let (span, _) = platform::guarded_region_layout(payload, platform::page_size())?;
-        let reservation = charge(span, placement)?;
-        Some(Self {
-            mapping: platform::alloc_guarded_region(payload, mode)?,
+    pub(crate) fn allocate(
+        payload: usize, mode: AllocationMode, placement: ChargeKind,
+    ) -> Result<Self, AllocationError> {
+        let (span, _) =
+            platform::guarded_region_layout(payload, platform::page_size()).ok_or(AllocationError::InvalidLayout)?;
+        let reservation = charge(span, placement).ok_or(AllocationError::LockBudgetExceeded)?;
+        Ok(Self {
+            mapping: platform::alloc_guarded_region(payload, mode).map_err(AllocationError::Os)?,
             _charge: reservation,
         })
     }

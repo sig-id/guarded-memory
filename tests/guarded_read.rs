@@ -2,7 +2,7 @@
 
 use std::io::{self, Read};
 
-use guarded_memory::GuardedBytes;
+use guarded_memory::{AllocationError, ConstantTimeEq, GuardedBytes, SecretString};
 
 #[test]
 fn eof_at_initial_and_later_boundaries_keeps_the_current_region() {
@@ -10,11 +10,8 @@ fn eof_at_initial_and_later_boundaries_keeps_the_current_region() {
     for capacity in [4096, 8192, 16_384] {
         let (contents, len) = GuardedBytes::read_from(&input[..capacity], 4096).unwrap();
         assert_eq!(len, capacity);
-        assert_eq!(contents.len(), capacity + 1);
-        contents.with_bytes(|bytes| {
-            assert_eq!(&bytes[..len], &input[..capacity]);
-            assert_eq!(bytes[len], 0);
-        });
+        assert_eq!(contents.allocation_len(), capacity + 1);
+        contents.with_bytes(|bytes| assert_eq!(bytes, &input[..capacity]));
     }
 }
 
@@ -56,11 +53,8 @@ fn short_reads_retry_at_the_boundary_and_preserve_the_guarded_lookahead() {
     };
     let (contents, len) = GuardedBytes::read_from(reader, 4).unwrap();
     assert_eq!(len, 5);
-    assert_eq!(contents.len(), 9);
-    contents.with_bytes(|bytes| {
-        assert_eq!(&bytes[..len], b"abcde");
-        assert_eq!(&bytes[len..], &[0; 4]);
-    });
+    assert_eq!(contents.allocation_len(), 9);
+    contents.with_bytes(|bytes| assert_eq!(bytes, b"abcde"));
 }
 
 /// The limit bounds the very first region, even when the caller asks for a
@@ -70,18 +64,18 @@ fn a_limit_below_the_initial_capacity_bounds_the_first_region() {
     let (contents, len) = GuardedBytes::read_from_limited("0123456789".as_bytes(), 4096, 10).unwrap();
     assert_eq!(len, 10);
     assert_eq!(
-        contents.len(),
+        contents.allocation_len(),
         11,
         "the region never exceeds the limit plus the EOF sentinel"
     );
-    contents.with_bytes(|bytes| assert_eq!(&bytes[..len], b"0123456789"));
+    contents.with_bytes(|bytes| assert_eq!(bytes, b"0123456789"));
 }
 
 #[test]
 fn empty_input_with_zero_initial_capacity_returns_an_empty_prefix() {
     let (contents, len) = GuardedBytes::read_from(io::empty(), 0).unwrap();
     assert_eq!(len, 0);
-    contents.with_bytes(|bytes| assert!(bytes.iter().all(|&byte| byte == 0)));
+    assert!(contents.is_empty());
 }
 
 #[test]
@@ -116,18 +110,18 @@ fn limited_read_accepts_exactly_the_limit_and_refuses_one_byte_more() {
     let (contents, len) = GuardedBytes::read_from_limited(&input[..4096], 256, 4096).unwrap();
     assert_eq!(len, 4096);
     assert_eq!(
-        contents.len(),
+        contents.allocation_len(),
         4097,
         "the region never exceeds the limit plus the EOF sentinel"
     );
-    contents.with_bytes(|bytes| assert_eq!(&bytes[..len], &input[..4096]));
+    contents.with_bytes(|bytes| assert_eq!(bytes, &input[..4096]));
     assert!(matches!(
         GuardedBytes::read_from_limited(&input[..], 256, 4096),
         Err(error) if error.kind() == io::ErrorKind::InvalidData
     ));
     let (contents, len) = GuardedBytes::read_from_limited(io::empty(), 0, 0).unwrap();
     assert_eq!(len, 0);
-    assert_eq!(contents.len(), 1);
+    assert_eq!(contents.allocation_len(), 1);
 }
 
 /// The limit bounds the allocation: a counting reader proves the call stops
@@ -153,12 +147,54 @@ fn limited_read_stops_reading_past_the_limit() {
         remaining: 64 * 1024 * 1024,
         served: 0,
     };
-    let error = GuardedBytes::read_from_limited(&mut reader, 1026, 1026)
-        .err()
-        .expect("oversized input refused");
+    let error = GuardedBytes::read_from_limited(&mut reader, 1026, 1026).expect_err("oversized input refused");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(
         reader.served, 1027,
         "one region at the cap plus the sentinel byte, then no more"
     );
+}
+
+#[test]
+fn only_input_bytes_reach_consumers_even_after_growth() {
+    for (input, initial, limit) in [("", 0, 0), ("abc", 128, 4096), ("abc\0", 1, 4), ("é🦀", 2, 12)] {
+        let read = || {
+            GuardedBytes::read_from_limited(input.as_bytes(), initial, limit)
+                .unwrap()
+                .0
+        };
+        let mut buffer = read();
+        assert_eq!(buffer.len(), input.len());
+        assert_eq!(buffer.is_empty(), input.is_empty());
+        assert!(buffer.allocation_len() > buffer.len());
+        buffer.with_bytes_mut(|bytes| assert_eq!(bytes, input.as_bytes()));
+        assert!(bool::from(buffer.ct_eq(&GuardedBytes::from_slice(input.as_bytes()))));
+        assert_eq!(buffer.into_owned_read().as_ref(), input.as_bytes());
+        let text = SecretString::try_from_utf8(read()).unwrap();
+        text.with_secret(|text| assert_eq!(text, input));
+        let mut buffer = read().into_resident();
+        buffer.zeroize();
+        buffer.with_bytes(|bytes| assert_eq!(bytes, vec![0; input.len()]));
+    }
+}
+
+#[test]
+fn input_allocation_errors_retain_their_cause() {
+    let error = GuardedBytes::read_from(io::empty(), usize::MAX).unwrap_err();
+    assert!(matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<AllocationError>()),
+        Some(AllocationError::InvalidLayout)
+    ));
+}
+
+#[test]
+fn invalid_reader_count_is_an_error() {
+    struct InvalidReader;
+    impl Read for InvalidReader {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            Ok(bytes.len() + 1)
+        }
+    }
+    let error = GuardedBytes::read_from_limited(InvalidReader, 4, 8).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }
