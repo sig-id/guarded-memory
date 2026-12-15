@@ -37,7 +37,7 @@ jobs:
       - name: Default features
         run: |
           cargo nextest archive --locked --lib --test guarded_api --test guarded_read --test source_wipe --archive-file target/full.tar.zst
-          cargo nextest run --archive-file target/full.tar.zst --no-tests fail
+          cargo nextest run --archive-file target/full.tar.zst --no-fail-fast --no-tests fail
           cargo test --locked --doc
       - name: Require process-wide locking and verify pool accounting
         if: runner.os == 'Linux'
@@ -50,5 +50,5 @@ jobs:
       - name: No default features
         run: |
           cargo nextest archive --locked --no-default-features --test guarded_api --test guarded_read --test source_wipe --archive-file target/minimal.tar.zst
-          cargo nextest run --archive-file target/minimal.tar.zst --no-tests fail
+          cargo nextest run --archive-file target/minimal.tar.zst --no-fail-fast --no-tests fail
           cargo test --locked --doc --no-default-features
