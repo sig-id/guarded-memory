@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 (2026-12-15)
 
 ### Breaking changes
 
@@ -30,6 +30,9 @@ ptrace policy is active. The Rust field is always `false` on macOS and Windows.
   where applicable. Existing `Option` constructors remain available.
 - Derive `Debug` on structs containing `GuardedBytes` or `GuardedKey`. Both
   owners print a fixed redacted value.
+- Run native tests on Linux, macOS and Windows. Linux checks process-wide
+  locking separately and verifies page permissions after unwinding.
+- Document private reporting in [SECURITY.md](SECURITY.md).
 
 ### Fixes
 
