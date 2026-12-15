@@ -2,7 +2,7 @@
 name = "guarded-memory"
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 description = "Locked memory with guard pages, scoped access and zeroization for keys, bytes, strings and fixed-layout records"
 repository = "https://github.com/sig-id/guarded-memory"

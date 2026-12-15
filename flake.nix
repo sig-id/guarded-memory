@@ -26,6 +26,10 @@
           packages = [ pkgs.rust-bin.stable."1.100.0".default pkgs.cargo-nextest ];
         };
 
+        msrv = pkgs.mkShell {
+          packages = [ pkgs.rust-bin.stable."1.85.0".minimal ];
+        };
+
         miri = pkgs.mkShell {
           packages = [
             (pkgs.rust-bin.nightly."2026-11-15".minimal.override {

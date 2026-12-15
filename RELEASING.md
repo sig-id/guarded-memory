@@ -8,6 +8,9 @@ process limits and fork behavior in isolated child processes.
 
 ```sh
 set -eu
+nix develop .#msrv -c cargo check --locked --lib --no-default-features
+nix develop .#msrv -c cargo check --locked --lib
+nix develop .#msrv -c cargo check --locked --lib --all-features
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps

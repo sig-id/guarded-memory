@@ -39,8 +39,9 @@ impl Budget {
     }
 
     fn acquire(&self, bytes: usize, placement: ChargeKind, limit: Option<usize>) -> Option<Charge<'_>> {
+        #[allow(deprecated, reason = "Rust 1.85 uses the original name for AtomicUsize::try_update")]
         self.used
-            .try_update(Relaxed, Relaxed, |used| {
+            .fetch_update(Relaxed, Relaxed, |used| {
                 used.checked_add(bytes)
                     .filter(|sum| *sum <= limit.unwrap_or(usize::MAX))
             })

@@ -93,9 +93,7 @@ pub fn expected(scenario: &Scenario, initial_capacity: usize, limit: Option<usiz
     loop {
         // Every call, serving or not, is offered the room left in the region.
         largest_buffer = largest_buffer.max(capacity + 1 - served);
-        if let Some((after, kind)) = scenario.fail_after
-            && served >= after
-        {
+        if let Some((_, kind)) = scenario.fail_after.filter(|(after, _)| served >= *after) {
             return Outcome::refused(kind, served, capacity, largest_buffer);
         }
         if served == scenario.input.len() {

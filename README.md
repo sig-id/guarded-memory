@@ -6,7 +6,7 @@ between uses. Moving a Rust handle leaves the underlying memory in place.
 
 ## Quick start
 
-Requires the Rust standard library and Rust 1.100 or later. To run the
+The library requires Rust 1.85 or later and the standard library. To run the
 examples from a checkout before publication, see [Development](#development).
 
 ```toml
@@ -107,7 +107,9 @@ text to a serializer. Only enable them at trusted boundaries.
 
 With Nix flakes, enter `nix develop` for Rust 1.100, rustfmt, Clippy and
 cargo-nextest. If you use direnv, review `.envrc` and run `direnv allow`
-once to load that shell automatically.
+once to load that shell automatically. Test and benchmark dependencies
+use the development toolchain. To check the library on the minimum
+supported Rust version, run `nix develop .#msrv -c cargo check --locked --lib --all-features`.
 
 For Miri, use the separate pinned nightly shell with matching Rust sources.
 
